@@ -143,10 +143,12 @@ def find_model_store():
     dirs = []
     if INSTALL:
         dirs.append(INSTALL / 'models' / 'models')
+    # 盘符必须带根反斜杠拼成绝对路径：Path('E:')/'x' 是"盘符相对路径"，
+    # 会按 E 盘当前工作目录解析——进程 cwd 在 E 盘别处时就扫不到真模型库。
     for drive in ('C:', 'D:', 'E:', 'F:'):
         dirs += [
-            Path(drive) / r'ProgramData\Topaz Labs LLC\Topaz Video\models\models',
-            Path(drive) / r'ProgramData\Topaz Labs LLC\Topaz Video\models',
+            Path(drive + r'\ProgramData\Topaz Labs LLC\Topaz Video\models\models'),
+            Path(drive + r'\ProgramData\Topaz Labs LLC\Topaz Video\models'),
         ]
     for d in dirs:
         if (d / 'slp26').is_dir() or (d / 'slp25').is_dir():
@@ -157,7 +159,7 @@ def find_model_store():
 def find_model_meta():
     """tvai 滤镜的模型元数据目录(含 apo-8.json 等)。"""
     for drive in ('C:', 'D:', 'E:', 'F:'):
-        d = Path(drive) / r'ProgramData\Topaz Labs LLC\Topaz Video\models'
+        d = Path(drive + r'\ProgramData\Topaz Labs LLC\Topaz Video\models')
         if (d / 'apo-8.json').is_file() or (d / 'aion-1.json').is_file():
             return d.resolve()
     return None
