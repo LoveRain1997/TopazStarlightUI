@@ -1739,13 +1739,14 @@ class App:
         # ── ① 输入 ──
         lf1 = ttk.Labelframe(main, text=' ① 输入视频 ')
         lf1.pack(fill='x', pady=4)
+        in_e = ttk.Entry(lf1, textvariable=self.vars['inpath'], width=40)
+        in_e.bind('<Return>', lambda *_: self._add_from_entry())
         self._row(lf1,
-                  (ttk.Entry(lf1, textvariable=self.vars['inpath'], width=46),
-                   {'fill': 'x', 'expand': True, 'padx': (0, 6)}),
-                  (ttk.Button(lf1, text='浏览…', width=8, command=self._browse), {}),
-                  (ttk.Button(lf1, text='添加多个…', width=11, command=self._browse_multi), {}),
+                  (in_e, {'fill': 'x', 'expand': True, 'padx': (0, 6)}),
+                  (ttk.Button(lf1, text='添加到列表', width=10, command=self._add_from_entry), {}),
+                  (ttk.Button(lf1, text='选择视频…', width=10, command=self._browse_multi), {}),
                   pady=4)
-        # 队列:多选加入,按序逐个处理;行带状态标记,未执行的可删/可排序
+        # 列表是唯一输入来源:添加即入列表(带状态标记),未执行的可删/可排序
         self._rows: list[dict] = []      # [{'path': str, 'status': pending/running/done/failed/cancelled}]
         qwrap = ttk.Frame(lf1)
         qwrap.pack(fill='x', pady=(0, 4))
@@ -1758,6 +1759,7 @@ class App:
         self.queue_list.configure(yscrollcommand=qs.set)
         self.queue_list.pack(side='left', fill='both', expand=True)
         qs.pack(side='right', fill='y')
+        self.queue_list.bind('<<ListboxSelect>>', self._on_queue_select)
         qbtn = ttk.Frame(lf1)
         qbtn.pack(fill='x', pady=(2, 0))
         for 文本, 命令 in (('移除', self._queue_remove), ('上移', lambda: self._queue_move(-1)),
@@ -1766,7 +1768,7 @@ class App:
                           ('清空', self._queue_clear)):
             ttk.Button(qbtn, text=文本, width=8, command=命令).pack(side='left', padx=(0, 4))
         ttk.Label(qbtn, text='按序逐个处理;运行中也能继续添加', style='Dim.TLabel').pack(side='left', padx=(6, 0))
-        self.info_lbl = ttk.Label(lf1, text='改完路径自动探测分辨率/帧率/帧数/音轨', style='Dim.TLabel',
+        self.info_lbl = ttk.Label(lf1, text=self._IN_HINT, style='Dim.TLabel',
                                   wraplength=780, justify='left')
         self.info_lbl.pack(fill='x', pady=(0, 5))
 
@@ -2023,18 +2025,11 @@ class App:
 
     # ---- 配置记忆 ----
     def _load_last(self):
-        """全量恢复上次会话的全部参数(勾选/下拉/数值/队列),失败逐项忽略。"""
+        """恢复上次会话的参数(勾选/下拉/数值等);不恢复上次的输入路径/视频列表,
+        避免残留路径被误当成待处理任务重复跑、多生成文件。失败逐项忽略。"""
         cfg = _load_config().get('last', {})
         if not cfg:
             return
-        if cfg.get('input'):
-            self.vars['inpath'].set(cfg['input'])
-            self._probe_async()
-
-        # 队列列表(存的是待处理文件)
-        for f in (cfg.get('inputs') or []):
-            if os.path.isfile(f):
-                self._rows.append({'path': os.path.normpath(f), 'status': 'pending'})
         self._render_queue()
 
         # ① 模式
@@ -2119,43 +2114,86 @@ class App:
                     self.vars['tune_' + k].set(str(tu[k]))
 
     # ---- 交互 ----
-    def _browse(self):
-        p = filedialog.askopenfilename(
-            title='选择输入视频',
-            filetypes=[('视频文件', '*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.flv'),
-                       ('所有文件', '*.*')])
-        if p:
-            self.vars['inpath'].set(p)
-            self._probe_async()
+    def _add_from_entry(self):
+        """把输入框里的路径(单个文件或文件夹)加入列表;加入后立即清空输入框,不留残留路径。"""
+        raw = self.vars['inpath'].get().strip().strip('"')
+        if not raw:
+            return
+        if os.path.isdir(raw):
+            files = [os.path.join(raw, n) for n in sorted(os.listdir(raw))
+                     if os.path.splitext(n)[1].lower() in CLI_视频后缀
+                     and os.path.isfile(os.path.join(raw, n))]
+            if not files:
+                messagebox.showinfo('添加视频', '这个文件夹里没有视频文件。', parent=self.root)
+                return
+        elif os.path.isfile(raw):
+            files = [raw]
+        else:
+            messagebox.showwarning('添加视频', f'路径不存在:\n{raw}', parent=self.root)
+            return
+        self._queue_add(files)
+        self.vars['inpath'].set('')
 
     def _browse_multi(self):
         files = filedialog.askopenfilenames(
-            title='选择多个视频(加入队列,按序处理)',
+            title='选择视频(可多选,加入列表后按序处理)',
             filetypes=[('视频文件', '*.mp4 *.mov *.mkv *.avi *.webm *.m4v *.ts *.flv'),
                        ('所有文件', '*.*')])
         if files:
-            self._queue_add(files)
+            self._queue_add([os.path.normpath(f) for f in files])
+            self.vars['inpath'].set('')
 
     def _queue_add(self, files):
-        """加入队列;已有任务在跑时,新文件直接追加进运行中任务的待处理列表。"""
-        已有 = {r['path'] for r in self._rows}
+        """加入列表;已在待处理/运行中的同路径跳过,已完成/失败/取消的同路径重新入队;
+        已有任务在跑时,新文件追加进运行中任务的待处理列表。加入后自动选中最后一项并探测。"""
+        idx = {r['path']: i for i, r in enumerate(self._rows)}
         运行中 = bool(self.job and self.job.status == 'running')
+        加了 = []
         for f in files:
             f = os.path.normpath(f)
-            if f in 已有:
+            if not os.path.isfile(f):
                 continue
-            self._rows.append({'path': f, 'status': 'pending'})
-            已有.add(f)
+            if f in idx:
+                r = self._rows[idx[f]]
+                if r['status'] in ('pending', 'running'):
+                    continue          # 已在列表里等跑/在跑,不重复入队
+                r['status'] = 'pending'
+                self._console_line(f'[列表] 重新入队: {os.path.basename(f)}')
+            else:
+                idx[f] = len(self._rows)
+                self._rows.append({'path': f, 'status': 'pending'})
             if 运行中:
                 with self.job.pending_lock:
                     self.job.pending.append(f)
-                self._console_line(f'[队列] 已追加: {os.path.basename(f)}(当前文件结束后自动开始)')
+                self._console_line(f'[列表] 已追加: {os.path.basename(f)}(当前文件结束后自动开始)')
+            加了.append(f)
         self._render_queue()
-        if 加了 := sum(1 for r in self._rows if r['status'] == 'pending'):
-            if not self.vars['inpath'].get() and files:
-                self.vars['inpath'].set(files[0])
-                self._probe_async()
+        if 加了:
+            i = idx[加了[-1]]
+            self.queue_list.selection_clear(0, 'end')
+            self.queue_list.selection_set(i)
+            self.queue_list.see(i)
+            self._probe_async(self._rows[i]['path'])
 
+    def _on_queue_select(self, _e=None):
+        sel = self.queue_list.curselection()
+        if sel and sel[0] < len(self._rows):
+            self._probe_async(self._rows[sel[0]]['path'])
+
+    def _sync_queue_view(self):
+        """列表增删后刷新显示;没选中或选中的行变了就重新探测,列表空则清掉探测结果。"""
+        self._render_queue()
+        sel = self.queue_list.curselection()
+        if sel and sel[0] < len(self._rows):
+            self._probe_async(self._rows[sel[0]]['path'])
+        elif self._rows:
+            self.queue_list.selection_set(0)
+            self._probe_async(self._rows[0]['path'])
+        else:
+            self._probe_async('')
+
+    _IN_HINT = ('粘贴视频路径后回车(或点「添加到列表」)加入列表;「选择视频…」可一次选多个;'
+                '选中列表里的文件查看分辨率/帧率/帧数/音轨')
     _QICON = {'pending': '', 'running': '▶ ', 'done': '✔ ',
               'failed': '✘ ', 'cancelled': '■ '}
 
@@ -2178,7 +2216,7 @@ class App:
         for i in sorted(self.queue_list.curselection(), reverse=True):
             if i < len(self._rows) and self._rows[i]['status'] == 'pending':
                 del self._rows[i]
-        self._render_queue()
+        self._sync_queue_view()
 
     def _queue_move(self, 方向):
         选中 = sorted(self.queue_list.curselection())
@@ -2205,32 +2243,39 @@ class App:
         # 只清已出结果的行;正在跑和待处理的保留
         self._rows = [r for r in self._rows
                       if r['status'] in ('pending', 'running')]
-        self._render_queue()
+        self._sync_queue_view()
 
     def _queue_clear(self):
         if any(r['status'] == 'running' for r in self._rows):
             return
         self._rows = []
-        self._render_queue()
+        self._sync_queue_view()
 
     def _queue_items(self):
         return [r['path'] for r in self._rows
                 if r['status'] == 'pending' and os.path.isfile(r['path'])]
 
     def _browse_dir(self):
-        start = self.vars['o_dir'].get() or os.path.dirname(self.vars['inpath'].get()) or None
+        sel = self.queue_list.curselection()
+        当前 = self._rows[sel[0]]['path'] if sel and sel[0] < len(self._rows) else ''
+        start = self.vars['o_dir'].get() or (os.path.dirname(当前) if 当前 else '') or None
         p = filedialog.askdirectory(title='选择输出目录', initialdir=start)
         if p:
             self.vars['o_dir'].set(p)
 
-    def _probe_async(self):
-        path = self.vars['inpath'].get().strip()
-        if not path or not os.path.isfile(path):
-            self.info = None
-            self.info_lbl.config(text=f'✘ 文件不存在: {path[:120]}' if path
-                                 else '✘ 请先填写视频路径', foreground=ERR)
+    def _probe_async(self, path=None):
+        path = (path if path is not None else self.vars['inpath'].get()).strip()
+        self._probe_seq = getattr(self, '_probe_seq', 0) + 1
+        seq = self._probe_seq
+        self.info = None
+        if not path:
+            self.info_lbl.config(text=self._IN_HINT, foreground=TX2)
+            return
+        if not os.path.isfile(path):
+            self.info_lbl.config(text=f'✘ 文件不存在: {path[:120]}', foreground=ERR)
             return
         self.info_lbl.config(text='探测中…', foreground=TX2)
+        name = os.path.basename(path)
         def work():
             dbg = []
             try:
@@ -2238,6 +2283,8 @@ class App:
             except Exception as e:
                 info = {'error': str(e)}
             def done():
+                if seq != self._probe_seq:      # 已经改选/删除了别的行,丢弃过期结果
+                    return
                 # 探测调试链路进控制台(成功也显示一行,失败显示全过程)
                 if dbg:
                     self.log_txt.config(state='normal')
@@ -2252,7 +2299,7 @@ class App:
                     return
                 self.info = info
                 self.info_lbl.config(foreground='#1b1b1b', text=(
-                    f'{info["width"]}×{info["height"]} · {info["fps"]:g} fps · '
+                    f'{name} · {info["width"]}×{info["height"]} · {info["fps"]:g} fps · '
                     f'{info["frames"]} 帧 · {info["duration"]}s · {info["vcodec"]}'
                     + (f' · 有音轨({info["audio_codec"]})' if info['has_audio'] else ' · 无音轨')))
                 if info['fps'] > 0:
@@ -2470,13 +2517,11 @@ class App:
             fps_out_v = 0.0
         if fps_out_v <= 0:
             fps_out_v = max(60.0, fps_in_v * 2.5)
+        # 列表是唯一输入来源:只处理列表里待处理(pending)的文件,不读输入框/不恢复残留
         inputs = self._queue_items()
-        单文件 = self.vars['inpath'].get().strip()
-        if not inputs and 单文件 and os.path.isfile(单文件):
-            inputs = [单文件]
         return {
             'mode': self.vars['mode'].get(),
-            'input': inputs[0] if inputs else 单文件,
+            'input': inputs[0] if inputs else '',
             'inputs': inputs,
             'trim_frames': int(float(self.vars['trim'].get() or 0)),
             'seg_seconds': 0 if self.vars['mode'].get() == 'fi'
@@ -2513,18 +2558,24 @@ class App:
 
     def _run(self):
         params = self._collect()
-        # 队列没有待处理项但有已完成/失败项时,询问是否全部重置重跑
-        if not self._queue_items() and any(
+        # 列表里没有待处理项但有已完成/失败项时,需用户明确确认才重置重跑
+        if not params['inputs'] and any(
                 r['status'] in ('done', 'failed', 'cancelled') for r in self._rows):
             if messagebox.askokcancel('重新处理',
-                                      '队列里没有待处理的文件。\n把已完成的和失败的都重置为待处理并重新处理?',
+                                      '列表里没有待处理的文件。\n把已完成的和失败的行都重置为待处理并重新处理?\n(会再生成一份输出)',
                                       parent=self.root):
                 for r in self._rows:
-                    r['status'] = 'pending'
+                    if r['status'] in ('done', 'failed', 'cancelled'):
+                        r['status'] = 'pending'
                 self._render_queue()
                 params = self._collect()
             else:
                 return
+        if not params['inputs']:
+            messagebox.showinfo('请先添加视频',
+                                '列表里没有待处理的视频。\n请粘贴路径回车,或点「选择视频…」加入列表。',
+                                parent=self.root)
+            return
         err = _validate(params)
         if err:
             messagebox.showwarning('参数有误', err, parent=self.root)
@@ -2811,6 +2862,12 @@ class App:
                     self.status_lbl.config(foreground=ERR)
                     self.step_lbl.config(text=job.error or '')
                     messagebox.showerror('任务失败', job.error or '未知错误', parent=self.root)
+                # 任务结束:没跑到的/停在运行中的行不再保持待处理,避免下次点开始被顺带重跑
+                if any(r['status'] in ('pending', 'running') for r in self._rows):
+                    for r in self._rows:
+                        if r['status'] in ('pending', 'running'):
+                            r['status'] = 'cancelled'
+                    self._render_queue()
                 self.job = None
         self.root.after(400, self._poll)
 
