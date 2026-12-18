@@ -1804,7 +1804,10 @@ class App:
         um.pack(fill='x')
         qrow = self._row(self.p_up, pady=1)
         ttk.Label(qrow, text='目标:', style='Dim.TLabel').pack(side='left')
-        for txt, tw in (('1080p', 1920), ('2K', 2560), ('4K', 3840)):
+        # 目标按「短边」对齐:1080p=短边1080、2K=短边1440、4K=短边2160。
+        # 横屏 16:9(1920x1080)就是 1920/2560/3840 宽;竖屏(如 832x1480)则对齐到 1080x1920/1440x2560/2160x3840,
+        # 不会再把竖屏按宽 1920 算成 3400+ 高的超大图
+        for txt, tw in (('1080p', 1080), ('2K', 1440), ('4K', 2160)):
             ttk.Button(qrow, text='→' + txt, width=7,
                        command=lambda t=tw: self._set_target(t)).pack(side='left', padx=2)
         ttk.Label(qrow, text='  增强强度(0.7柔和/1.0默认/1.3最猛):', style='Dim.TLabel').pack(side='left', padx=(10, 2))
@@ -2282,12 +2285,24 @@ class App:
         v = round(float(val), 1)
         self.vars['u_strength_v'].set(f'{v:.1f}')
 
-    def _set_target(self, target_w):
-        if not self.info or not self.info['width']:
+    def _set_target(self, target_short):
+        """目标按钮:把视频短边放大到 target_short(1080/1440/2160)。
+        横屏对齐宽高里的短边(16:9 即 1920x1080 等),竖屏对齐宽度(1080x1920 等);
+        倍数保留 4 位小数(2 位会因四舍五入差 2px),夹在引擎允许的 1.0~4.0x。"""
+        if not self.info or not self.info.get('width') or not self.info.get('height'):
             return
-        s = round(target_w / self.info['width'], 2)
-        self.vars['u_scale'].set(f'{s:.2f}')
+        short_side = min(self.info['width'], self.info['height'])
+        s = target_short / short_side
+        note = ''
+        if s < 1.0:
+            s, note = 1.0, '(源片短边已≥目标,取最小 1x)'
+        elif s > 4.0:
+            s, note = 4.0, '(目标需>4x,取上限 4x)'
+        s = round(s, 4)
+        self.vars['u_scale'].set(f'{s:.4f}'.rstrip('0').rstrip('.'))
         self._upd_size()
+        if note:
+            self.vars['outsize'].set(self.vars['outsize'].get() + ' ' + note)
 
     def _upd_size(self, *_):
         if not self.info:
