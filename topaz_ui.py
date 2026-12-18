@@ -698,9 +698,35 @@ class Job:
         self.t_end = None
         self.procs = []
         self.cancelled = False
+        # 任务日志落盘:logs/job_<日期_时间>_<id>.log(界面重启/程序退出后仍可查)
+        self.log_path = None
+        self._logf = None
+        try:
+            _ld = APP_DIR / 'logs'
+            _ld.mkdir(parents=True, exist_ok=True)
+            self.log_path = _ld / f'job_{datetime.now().strftime("%Y%m%d_%H%M%S")}_{self.id}.log'
+            self._logf = open(self.log_path, 'w', encoding='utf-8')
+        except Exception:
+            self.log_path = None
 
     def logf(self, msg):
-        self.log.append(f'[{datetime.now().strftime("%H:%M:%S")}] {msg}')
+        line = f'[{datetime.now().strftime("%H:%M:%S")}] {msg}'
+        self.log.append(line)
+        f = self._logf
+        if f:
+            try:
+                f.write(line + '\n')
+                f.flush()
+            except Exception:
+                pass
+
+    def close_log(self):
+        try:
+            if self._logf:
+                self._logf.close()
+        except Exception:
+            pass
+        self._logf = None
 
     def step(self, name):
         self.steps.append({'name': name, 'status': 'running', 'pct': 0, 'note': '',
@@ -863,6 +889,18 @@ def run_upscale(job, in_path, out_path, p, pbase=0.0, pspan=100.0):
 
     proc = _popen(cmd, env, cwd=str(ns_dir), job=job)
     _consume(proc, job, 0, '超分', keyset='ns', pbase=pbase, pspan=pspan)
+    # 引擎偶发 0xC0000005 崩溃(实测崩在 torch 自带 libiomp5md.dll 的 OpenMP 工作线程),
+    # 同一段重跑一次即可恢复;残留的半截输出先删掉
+    if proc.returncode == 3221225477 and not job.cancelled:
+        job.logf(f'[超分] ⚠ 引擎崩溃 (exit {proc.returncode} = 0xC0000005 访问冲突),'
+                 '自动重跑本段一次 …')
+        if os.path.isfile(out_path):
+            try:
+                os.remove(out_path)
+            except OSError:
+                pass
+        proc = _popen(cmd, env, cwd=str(ns_dir), job=job)
+        _consume(proc, job, 0, '超分', keyset='ns', pbase=pbase, pspan=pspan)
     if job.cancelled:
         raise RuntimeError('已取消')
     if proc.returncode != 0:
@@ -954,7 +992,7 @@ def mux_audio(job, video_only, src_with_audio, out_path, keep_audio=True):
         raise RuntimeError('已取消')
     if r.returncode != 0 or not os.path.isfile(out_path):
         raise RuntimeError('合成失败: ' + (r.stderr or '')[-400:])
-    job.logf('[合成] 已合并音轨 → ' + os.path.basename(out_path))
+    job.logf('[合成] 已合并音轨 → ' + os.path.basename(str(out_path)).replace('.part.', '.'))
 
 
 # ---- 试跑裁剪 ---------------------------------------------------------------
@@ -1049,28 +1087,36 @@ def split_video(job, in_path, out_dir, tag, seg_sec, info):
              for f, a in plans]
 
     files = []
+    reused = 0
     for i in range(n):
         out = out_dir / f'_seg{i:03d}_{tag}.mp4'
+        if out.is_file() and out.stat().st_size > 0:      # 上次已切好 → 续跑复用
+            files.append(out)
+            reused += 1
+            job.set_pct(min(99, int((i + 1) * 100 / n)), note=f'{i + 1}/{n} 段')
+            continue
+        part = _part_path(out)
         ss, t = i * actual, min(actual, dur - i * actual)
         ok = False
+        r = None
         for f, a in plans:
+            _drop(part)
             cmd = [f] + base + ['-ss', f'{ss:.3f}', '-t', f'{t:.3f}', '-i', str(in_path)] \
-                + a + [str(out)]
+                + a + [str(part)]
             r = subprocess.run(cmd, capture_output=True, text=True, timeout=3600,
                                creationflags=CREATE_NO_WINDOW)
-            if r.returncode == 0 and os.path.isfile(out) and os.path.getsize(out) > 0:
+            if r.returncode == 0 and os.path.isfile(part) and os.path.getsize(part) > 0:
                 ok = True
                 break
         if not ok:
-            for f2 in files:
-                try:
-                    f2.unlink()
-                except OSError:
-                    pass
-            raise RuntimeError(f'分割第 {i + 1}/{n} 段失败: ' + (r.stderr or '')[-300:])
+            _drop(part)
+            raise RuntimeError(f'分割第 {i + 1}/{n} 段失败: '
+                               + ((r.stderr if r else '') or '')[-300:])
+        os.replace(part, out)                             # 完整写完才改成正式名
         files.append(out)
         job.set_pct(min(99, int((i + 1) * 100 / n)), note=f'{i + 1}/{n} 段')
-    job.logf(f'[分割] {dur:.1f}s → {n} 段 × {actual:.1f}s')
+    job.logf(f'[分割] {dur:.1f}s → {n} 段 × {actual:.1f}s'
+             + (f'(复用上次已完成 {reused} 段)' if reused else ''))
     return files, n
 
 
@@ -1109,6 +1155,60 @@ def unique_path(directory, stem):
     return p
 
 
+def _part_path(p):
+    """原子落盘临时名: foo.mp4 → foo.part.mp4(同目录, 扩展名仍是 .mp4 以便引擎/ffmpeg 识别)。
+    正式名存在 ⇔ 该步已完整跑完;中断后重跑同一任务时按正式名复用已完成片段。"""
+    p = Path(p)
+    return p.with_name(p.stem + '.part' + p.suffix)
+
+
+def _drop(path):
+    try:
+        Path(path).unlink()
+    except OSError:
+        pass
+
+
+def _task_tag(src, p, seg_sec, info):
+    """断点续跑标识:同一输入文件 + 同一套参数 → 同一个 tag(临时文件名带 tag)。
+    换文件/改影响本步的参数 → tag 变,不会误用上次的旧片段。"""
+    up, fi = p.get('upscale', {}), p.get('fi', {})
+    mode = p.get('mode', 'upscale')
+    st = Path(src).stat()
+    key = {
+        'src': str(Path(src)).lower(), 'size': st.st_size, 'mtime': st.st_mtime_ns,
+        'mode': mode, 'trim': int(p.get('trim_frames') or 0),
+        'seg': round(float(seg_sec or 0), 3),
+    }
+    if mode in ('upscale', 'chain'):
+        key['up'] = [up.get('model'), float(up.get('scale') or 0),
+                     float(up.get('strength') or 0), float(up.get('vram') or 0),
+                     up.get('tune')]
+    if mode in ('fi', 'chain'):
+        key['fi'] = [fi.get('model'), float(fi.get('fps_in') or info.get('fps') or 0),
+                     float(fi.get('fps_out') or 0), float(fi.get('slowmo') or 1),
+                     int(fi.get('instances') or 0), float(fi.get('vram') or 0),
+                     bool(fi.get('rdt_on')), float(fi.get('rdt_sens') or 0),
+                     bool(fi.get('scene'))]
+    return hashlib.sha1(json.dumps(key, sort_keys=True, ensure_ascii=False,
+                                   default=str).encode()).hexdigest()[:8]
+
+
+def _task_tag_fi(tag, fi):
+    key = [tag, fi.get('model'), fi.get('fps_in'), fi.get('fps_out'),
+           fi.get('slowmo'), fi.get('instances'), fi.get('vram'),
+           fi.get('rdt_on'), fi.get('rdt_sens'), fi.get('scene')]
+    return hashlib.sha1(json.dumps(key, sort_keys=True, default=str).encode()).hexdigest()[:8]
+
+
+def _cleanup_temps(out_dir, stems):
+    """成功收尾时删掉本任务的全部临时产物(传入带通配的名字片段)。中断时不会走到这里——
+    已完成的片段保留供下次续跑。"""
+    for s in stems:
+        for f in Path(out_dir).glob(s):
+            _drop(f)
+
+
 def _fmt_dur(sec):
     if sec >= 5400:
         return f'~{sec / 3600:.1f}小时'
@@ -1133,8 +1233,6 @@ def _save_perf(key, val):
 
 def job_worker(job):
     """多文件队列:逐个文件跑完整管线;单文件失败记日志并继续下一个。"""
-    tmp_files = []
-
     def 处理单个(src_str):
         """处理一个文件。返回 'done' / 'failed' / 'cancelled'。"""
         p = job.params
@@ -1161,16 +1259,29 @@ def job_worker(job):
             标注 = '_'.join(标注) or '处理'
         final = unique_path(out_dir, f'{src.stem}_{标注}')
         out_dir.mkdir(parents=True, exist_ok=True)
-        tag = uuid.uuid4().hex[:8]
 
-        # 试跑裁剪
+        # 试跑裁剪(文件名按输入+帧数确定,中断后可复用)
         work_in = src
         trim_n = int(p.get('trim_frames') or 0)
+        tag_trim = None
         if trim_n > 0:
+            st0 = src.stat()
+            tag_trim = hashlib.sha1(json.dumps(
+                [str(src).lower(), st0.st_size, st0.st_mtime_ns, trim_n]).encode()
+            ).hexdigest()[:8]
             job.step(f'试跑裁剪 (前 {trim_n} 帧)')
-            t = out_dir / f'_trim_{tag}.mp4'
-            tmp_files.append(t)
-            trim_clip(job, src, t, trim_n)
+            t = out_dir / f'_trim_{tag_trim}.mp4'
+            if t.is_file() and t.stat().st_size > 0:
+                job.logf('[试跑] 复用上次已裁剪的片段')
+            else:
+                part = _part_path(t)
+                _drop(part)
+                try:
+                    trim_clip(job, src, part, trim_n)
+                except Exception:
+                    _drop(part)
+                    raise
+                os.replace(part, t)
             job.finish_step()
             work_in = t
         job.info = probe_video(work_in, log=job.logf)
@@ -1193,6 +1304,8 @@ def job_worker(job):
         if dur <= 0 and info.get('fps'):
             dur = info['frames'] / info['fps']
         n_seg = max(1, int(-(-dur // seg_sec))) if (seg_sec > 0 and dur > 0) else 1
+        # 断点续跑标识:同一输入+同一套参数 → 同一 tag,临时文件名带它,重跑时认领上次完成的片段
+        tag = _task_tag(src, p, seg_sec, info)
 
         # 跑前预估:按历史实测速度(秒/帧·百万像素)估算各阶段耗时
         perf = _load_config().get('perf') or {}
@@ -1218,11 +1331,10 @@ def job_worker(job):
             job.logf('[预估] ' + ' + '.join(est_parts)
                      + '(按历史实测速度;分段会因重复加载模型略增)')
 
-        # 物理分割
+        # 物理分割(正式名文件存在 ⇒ 该段已完整切好;中断后重跑自动复用)
         if n_seg > 1:
             job.step(f'分割 ({n_seg} 段 × ~{seg_sec:.0f}s)')
             seg_files, n_seg = split_video(job, work_in, out_dir, tag, seg_sec, info)
-            tmp_files.extend(seg_files)
             job.finish_step(note=f'{n_seg} 段')
         else:
             seg_files = [work_in]
@@ -1237,9 +1349,20 @@ def job_worker(job):
             span = 100.0 / n_seg
             for i, seg in enumerate(seg_files):
                 t = out_dir / f'_ns{i:03d}_{tag}.mp4'
-                tmp_files.append(t)
+                if t.is_file() and t.stat().st_size > 0:      # 中断前已跑完 → 跳过
+                    outs.append(t)
+                    job.set_pct((i + 1) * span)
+                    job.logf(f'[超分] 段 {i + 1}/{n_seg} 已完成(续跑复用,跳过)')
+                    continue
+                part = _part_path(t)
+                _drop(part)                                    # 上次中断残留的半成品
                 job.info = probe_video(seg)   # 每段帧数不同,run_upscale 依赖 job.info
-                run_upscale(job, seg, t, up, pbase=i * span, pspan=span)
+                try:
+                    run_upscale(job, seg, part, up, pbase=i * span, pspan=span)
+                except Exception:
+                    _drop(part)                                # 只丢本段半成品,已完成段保留
+                    raise
+                os.replace(part, t)                            # 完整跑完才改成正式名
                 outs.append(t)
                 job.logf(f'[超分] 段 {i + 1}/{n_seg} 完成 '
                          f'({job.info["frames"]} 帧 → {job.info["width"]}x{job.info["height"]})')
@@ -1275,8 +1398,17 @@ def job_worker(job):
                 # 纯超分模式合并即收尾前的整片
                 job.step('合并分段 (超分后无损拼接)')
                 merged = out_dir / f'_merged_{tag}.mp4'
-                tmp_files.append(merged)
-                concat_segments(job, outs, merged)
+                if merged.is_file() and merged.stat().st_size > 0:
+                    job.logf('[合并] 复用上次已合并的分段(续跑)')
+                else:
+                    part = _part_path(merged)
+                    _drop(part)
+                    try:
+                        concat_segments(job, outs, part)
+                    except Exception:
+                        _drop(part)
+                        raise
+                    os.replace(part, merged)
                 job.finish_step()
                 work_in = merged
         else:
@@ -1287,11 +1419,21 @@ def job_worker(job):
             fi = dict(fi)
             if mode == 'chain' and not fi.get('fps_in'):
                 fi['fps_in'] = info['fps']
+            tag_fi = _task_tag_fi(tag, fi)
             t_fi0 = time.time()
             job.step(f'插帧 ({fi.get("model", "aion-1")}) · 整片')
-            t = out_dir / f'_fi_{tag}.mp4'
-            tmp_files.append(t)
-            run_fi(job, work_in, t, fi, frames_in=frames_src)
+            t = out_dir / f'_fi_{tag_fi}.mp4'
+            if t.is_file() and t.stat().st_size > 0:
+                job.logf('[插帧] 复用上次已完成的插帧文件(续跑)')
+            else:
+                part = _part_path(t)
+                _drop(part)
+                try:
+                    run_fi(job, work_in, part, fi, frames_in=frames_src)
+                except Exception:
+                    _drop(part)
+                    raise
+                os.replace(part, t)
             job.finish_step()
             # 记录实测速度(秒/输出帧·输入百万像素)
             fps_in_ = float(fi.get('fps_in') or info['fps'] or 24)
@@ -1302,10 +1444,25 @@ def job_worker(job):
                        / max(1.0, out_fr_total) / max(0.01, fi_in_mpx))
             work_in = t
 
-        # 合成输出 (音轨+faststart)
+        # 合成输出 (音轨+faststart):先写 .part,成功后再改成最终名
         job.step('合成输出 (音轨+faststart)')
-        mux_audio(job, work_in, src, final, keep_audio=out_cfg.get('keep_audio', True))
+        part = _part_path(final)
+        _drop(part)
+        try:
+            mux_audio(job, work_in, src, part, keep_audio=out_cfg.get('keep_audio', True))
+        except Exception:
+            _drop(part)
+            raise
+        os.replace(part, final)
         job.finish_step()
+
+        # 全部成功:清理本任务的全部临时产物(失败/取消/退出不会走到这里,已完成片段会保留供续跑)
+        temps = [f'_seg*_{tag}*', f'_ns*_{tag}*', f'_merged_{tag}*']
+        if mode in ('fi', 'chain'):
+            temps.append(f'_fi_{tag_fi}*')
+        if tag_trim:
+            temps.append(f'_trim_{tag_trim}*')
+        _cleanup_temps(out_dir, temps)
 
         return str(final)
 
@@ -1362,12 +1519,9 @@ def job_worker(job):
         job.logf(f'✘ 异常: {job.error}')
     finally:
         job.t_end = time.time()
-        for f in tmp_files:
-            try:
-                if f.exists():
-                    f.unlink()
-            except OSError:
-                pass
+        # 不再统一清理临时文件:已完整跑完的片段/中间文件保留,供下次跑同一任务续跑复用
+        # (成功收尾时在 处理单个 末尾清理;失败/取消/退出时只丢弃未写完的 .part 文件)
+        job.close_log()
         with Job._lock:
             if Job.active is job:
                 Job.active = None
