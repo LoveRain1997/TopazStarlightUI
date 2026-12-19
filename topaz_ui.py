@@ -80,6 +80,7 @@ SLPTUNE_DIR = _RUNTIME_DIR / 'slptune' if (_RUNTIME_DIR / 'slptune' / 'sitecusto
     else APP_DIR / 'slptune'
 
 CREATE_NO_WINDOW = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+BELOW_NORMAL_PRIORITY_CLASS = getattr(subprocess, 'BELOW_NORMAL_PRIORITY_CLASS', 0)
 
 # ===========================================================================
 # 引擎定位
@@ -228,19 +229,79 @@ SLP_DISP = {mid: disp for disp, mid in SLP_MODELS}
 FI_DISP = {mid: disp for disp, mid in FI_MODELS}
 
 # ---- 引擎调优(思路源自 skv89/Topaz-SLP-Launcher:PYTHONPATH+sitecustomize
-#      在 neuroserver 进程内改 SLP 模块全局变量)。本机实测(RTX 5080 16G,144帧):
+#      在 neuroserver 进程内改 SLP 模块全局变量)。小图实测(144帧 320×240→640×480):
 #      原生(块121/tile640-480) 46.2s;块33+封顶2G 94.6s(慢2x,省显存救急);
-#      tile 1024 → 显存打满爬行(16G 卡勿用)。≥14G 显存保持原生即最快。 ----
+#      tile 1024 → 显存打满爬行。大输出(≥4MP)时原生块会超显存走 PCIe, 自动策略改按工作集挑档。 ----
 
 TUNE_PRESETS = ['自动 (按显存,推荐)', '原生默认 (不注入)', '保守省显存', '自定义']
 
+# ---- 运行模式: 决定给桌面/浏览器留多少显存 ----
+# 日常: 浏览器/桌面常驻, 显存预算 = 总显存 − 3.0G(渲染不能把显存占满, 否则浏览器被挤到系统内存);
+#       同时 neuroserver/ffmpeg 降为 BelowNormal CPU 优先级, 让路给前台应用。
+# 全力: 独占 GPU, 只留 1.0G 给 DWM 合成, 预算 = 总显存 − 1.0G。
+# 两种模式都只是"封顶": 手动显存上限比预算小的时候按手动值。
+RUN_MODES = ['日常 (浏览器常驻,留显存给桌面)', '全力 (独占 GPU,跑满)']
+RUN_DAILY, RUN_FULL = RUN_MODES
+RUN_RESERVE_GB = {RUN_DAILY: 3.0, RUN_FULL: 1.0}
 
-def tune_settings(preset, custom=None, gpu_sel='auto', vram_setting=96):
+
+def run_budget_gb(run_mode, vram_setting=96, gpu_sel='auto'):
+    """本任务实际生效的显存预算(GiB)= min(显存上限(96=不设限→显卡总显存), 总显存 − 模式预留)。"""
+    total = gpu_vram_gb(gpu_sel)
+    try:
+        raw = float(vram_setting)
+    except (TypeError, ValueError):
+        raw = 96.0
+    cap = total if raw >= 90 else min(raw, total)
+    reserve = RUN_RESERVE_GB.get(run_mode)
+    if reserve:
+        cap = min(cap, total - reserve)
+    return round(max(4.0, cap), 1)
+
+
+# ---- 自动调优的工作集估算 ----
+# 2026-12-19 RTX 5080 16G 实测: 输出 2062x3764(7.8MP) + 原生 121 帧时间块, 引擎实际占用 ≈26GiB
+# (专用 14GiB + WDDM 共享/系统内存 12GiB) → Bus Interface Load 100%, GPU 显示 99% 但只有 74W/21% TDP,
+# 8 小时里 VAE 编解码占 83%、DiT 只占 17%。所以"原生块 121"只在输出小/卡大时装得下才最快。
+# 拟合: 工作集GiB ≈ 1.5(模型/固定) + 0.0275 × 输出百万像素 × 时间块帧数, 再留 15% 安全余量。
+SLP_TUNE_BASE_GB = 1.5
+SLP_TUNE_GB_PER_FRAME_MPX = 0.0275
+SLP_TUNE_SAFETY = 1.15
+# 各档注入参数(块必须 4n+1)
+_TUNE_TIER = {
+    49: {'PIX_CHUNK': 49},                                              # VAE 上限按预算在下面补
+    33: {'PIX_CHUNK': 33, 'ENC_TILE': 512, 'ENC_OVERLAP': 64,
+         'DEC_TILE': 384, 'DEC_OVERLAP': 48},
+    0:  {'PIX_CHUNK': 33, 'VAE_CONV_MAX_MEM': 3,                         # 33 也装不下 → 最保守
+         'ENC_TILE': 384, 'ENC_OVERLAP': 48, 'DEC_TILE': 288, 'DEC_OVERLAP': 36},
+}
+
+
+def _tune_need_gb(out_mpx, chunk):
+    return (SLP_TUNE_BASE_GB + SLP_TUNE_GB_PER_FRAME_MPX * out_mpx * chunk) * SLP_TUNE_SAFETY
+
+
+def _tune_tier(vram, out_mpx):
+    """按"时间块工作集装得下"挑最大档;121 装得下返回 None(原生不注入)。"""
+    if _tune_need_gb(out_mpx, 121) <= vram:
+        return None
+    for chunk in (49, 33):
+        if _tune_need_gb(out_mpx, chunk) <= vram:
+            t = dict(_TUNE_TIER[chunk])
+            t['VAE_CONV_MAX_MEM'] = max(2, int(vram - 4))
+            return t
+    return dict(_TUNE_TIER[0])
+
+
+def tune_settings(preset, custom=None, gpu_sel='auto', vram_setting=96, out_mpx=None):
     """返回注入 env dict;None=不注入(原生)。
-    自动策略: >=14G 原生 / 10~14G 块49+封VAE / 8~10G 块33+缩tile / <8G 最保守。"""
+    自动策略: 已知输出面积时按工作集估算挑档(121→49→33, 见上);不知道输出尺寸(CLI 早期调用)
+    时沿用按显存档位分档。"""
     vram = float(vram_setting) if vram_setting and float(vram_setting) < 90 \
         else gpu_vram_gb(gpu_sel)
     if preset == '自动 (按显存,推荐)':
+        if out_mpx:
+            return _tune_tier(vram, out_mpx)
         if vram >= 14:
             return None
         if vram >= 10:
@@ -818,11 +879,19 @@ def _consume(proc, job, est_total, tag, keyset='ffmpeg', pbase=0.0, pspan=100.0)
     proc.wait()
 
 
+def _proc_flags(job=None):
+    """子进程创建标志:日常模式把 neuroserver/ffmpeg 降为 BelowNormal, CPU 侧(swscale/解码/编码)让路给浏览器。"""
+    flags = CREATE_NO_WINDOW
+    if job is not None and job.params.get('run_mode') == RUN_DAILY:
+        flags |= BELOW_NORMAL_PRIORITY_CLASS
+    return flags
+
+
 def _popen(cmd, env, cwd=None, job=None):
     p = subprocess.Popen(cmd, env=env, cwd=cwd,
                          stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                          text=True, encoding='utf-8', errors='replace',
-                         creationflags=CREATE_NO_WINDOW)
+                         creationflags=_proc_flags(job))
     if job:
         job.procs.append(p)
         if job.cancelled:
@@ -879,6 +948,10 @@ def run_upscale(job, in_path, out_path, p, pbase=0.0, pspan=100.0):
     gpu_name = 'Auto' if p.get('gpu') in (None, '', 'auto') else f'驱动号{p["gpu"]}'
     job.logf(f'[超分] 模型 {model} | {w}x{h} → {ow}x{oh} (x{scale}) | '
              f'强度 {p["strength"]} | 显存上限 {p["vram"]}GiB | GPU {gpu_name}')
+    rm = job.params.get('run_mode')
+    if rm:
+        job.logf(f'[运行] {rm} · 生效显存预算 {p["vram"]}GiB'
+                 f'(模式预留 {RUN_RESERVE_GB.get(rm, 0):.1f}GiB)')
 
     tune = p.get('tune')
     if tune:
@@ -1298,7 +1371,9 @@ def job_worker(job):
             ow = int(round(info['width'] * scale)); ow += ow % 2
             oh = int(round(info['height'] * scale)); oh += oh % 2
             seg_sec = auto_seg_seconds(up.get('vram'), up.get('gpu'), ow, oh)
-            job.logf(f'[分段] 自动: 显存 {gpu_vram_gb(up.get("gpu")):.0f}GiB, '
+            vb = float(up.get('vram') or 96)
+            vb = vb if vb < 90 else gpu_vram_gb(up.get('gpu'))
+            job.logf(f'[分段] 自动: 可用显存 {vb:.1f}GiB, '
                      f'输出 {ow}x{oh} → 每段 ≈{seg_sec}s')
         dur = float(info.get('duration') or 0)
         if dur <= 0 and info.get('fps'):
@@ -1671,6 +1746,7 @@ class App:
         v['u_strength'] = tk.DoubleVar(value=1.0)
         v['u_strength_v'] = tk.StringVar(value='1.0')
         v['u_vram'] = tk.StringVar(value='96')
+        v['runmode'] = tk.StringVar(value=RUN_DAILY)
         v['u_fps'] = tk.StringVar(value='24')
         v['f_model'] = tk.StringVar(value='Aion 补帧 (AI视频推荐)')
         v['f_fps_in'] = tk.StringVar(value='24')
@@ -1818,13 +1894,22 @@ class App:
         sc.pack(side='left')
         ttk.Label(qrow, textvariable=self.vars['u_strength_v'], foreground=GOLD,
                   width=4).pack(side='left')
+        self.runmode_cb = ttk.Combobox(self.p_up, textvariable=self.vars['runmode'],
+                                       state='readonly', width=27, values=RUN_MODES)
+        self.runmode_cb.bind('<<ComboboxSelected>>',
+                             lambda *_: (self._upd_seg(), self._upd_tune()))
         self._row(self.p_up,
-                  (self._lab(self.p_up, '显存上限'), {'padx': (0, 6)}),
+                  (self._lab(self.p_up, '运行模式'), {'padx': (0, 6)}),
+                  (self.runmode_cb, {}),
+                  (self._lab(self.p_up, '显存上限'), {'padx': (16, 6)}),
                   (ttk.Spinbox(self.p_up, textvariable=self.vars['u_vram'],
                                from_=4.0, to=96.0, increment=0.1, width=7), {}),
-                  (ttk.Label(self.p_up, text='GiB(96=不设限;16G卡建议14)', style='Dim.TLabel'),
-                   {'padx': (6, 20)}),
-                  (ttk.Label(self.p_up, text='输出帧率'), {'padx': (0, 6)}),
+                  (ttk.Label(self.p_up, text='GiB'), {'padx': (4, 0)}),
+                  pady=4)
+        self.vram_hint = ttk.Label(self.p_up, text='', style='Dim.TLabel')
+        self._row(self.p_up,
+                  (self.vram_hint, {}),
+                  (ttk.Label(self.p_up, text='   输出帧率'), {'padx': (0, 6)}),
                   (ttk.Spinbox(self.p_up, textvariable=self.vars['u_fps'],
                                from_=1, to=120, increment=1, width=6), {}),
                   (ttk.Label(self.p_up, text='与视频实际帧率一致', style='Dim.TLabel'),
@@ -2004,6 +2089,7 @@ class App:
         self._on_mode()
         self.vars['u_scale'].trace_add('write', lambda *_: self._upd_size())
         self.vars['u_vram'].trace_add('write', lambda *_: (self._upd_seg(), self._upd_tune()))
+        self.vars['runmode'].trace_add('write', lambda *_: (self._upd_seg(), self._upd_tune()))
         self.vars['seg'].trace_add('write', lambda *_: self._upd_seg())
         self.gpu_cb.bind('<<ComboboxSelected>>',
                          lambda *_: (self._upd_seg(), self._upd_tune()))
@@ -2038,6 +2124,8 @@ class App:
             self._on_mode()
 
         # ② 超分参数(模型存的是 id,回填显示名;兼容已是显示名的旧配置)
+        if cfg.get('run_mode') in RUN_MODES:
+            self.vars['runmode'].set(cfg['run_mode'])
         u = cfg.get('upscale') or {}
         if u:
             if u.get('model'):
@@ -2050,7 +2138,9 @@ class App:
             if u.get('strength'):
                 self.vars['u_strength'].set(float(u['strength']))
                 self.vars['u_strength_v'].set(f"{float(u['strength']):.1f}")
-            if u.get('vram'):
+            if u.get('vram_set') is not None:
+                self.vars['u_vram'].set(str(u['vram_set']))
+            elif u.get('vram'):
                 self.vars['u_vram'].set(str(u['vram']))
             if u.get('enc'):
                 # 配置里存的是 'gpu'/'cpu',映射回下拉显示名
@@ -2373,10 +2463,67 @@ class App:
                 return 'auto'
         return 'auto'
 
+    def _vram_effective(self):
+        """当前 UI 设置下本任务生效的显存预算(GiB) = min(显存上限, 总显存 − 模式预留)。"""
+        try:
+            raw = float(self.vars['u_vram'].get() or 96)
+        except (TypeError, ValueError):
+            raw = 96.0
+        return run_budget_gb(self.vars['runmode'].get(), raw, self._gpu_idx())
+
+    def _out_mpx(self):
+        """输出分辨率面积(百万像素);未探测到输入/倍率非法时 None。"""
+        if not self.info or not self.info.get('width'):
+            return None
+        try:
+            s = float(self.vars['u_scale'].get())
+        except (TypeError, ValueError):
+            return None
+        w = round(self.info['width'] * s / 2) * 2
+        h = round(self.info['height'] * s / 2) * 2
+        return w * h / 1e6 if w > 0 and h > 0 else None
+
+    def _tune_now(self):
+        """按当前 UI(预设/自定义/运行模式/输出面积)算出的调优注入参数;None=原生。
+        _collect() 与提示行共用这一份,所见即所跑。"""
+        preset = self.vars['tune'].get()
+        custom = None
+        if preset == TUNE_PRESETS[3]:
+            et = int(float(self.vars['tune_enc'].get() or 512))
+            dt = int(float(self.vars['tune_dec'].get() or 384))
+            custom = {'chunk': int(float(self.vars['tune_chunk'].get() or 33)),
+                      'conv': int(float(self.vars['tune_conv'].get() or 4)),
+                      'enc_tile': et, 'enc_overlap': max(8, et // 8),
+                      'dec_tile': dt, 'dec_overlap': max(8, dt // 8)}
+        return tune_settings(preset, custom, self._gpu_idx(),
+                             self._vram_effective(), self._out_mpx())
+
+    def _upd_vram_hint(self, *_):
+        """显存上限旁的动态提示:生效值 = min(显存上限, 总显存 − 运行模式预留)。"""
+        if not hasattr(self, 'vram_hint'):
+            return
+        rm = self.vars['runmode'].get()
+        total = gpu_vram_gb(self._gpu_idx())
+        eff = self._vram_effective()
+        rsv = RUN_RESERVE_GB.get(rm, 0.0)
+        try:
+            raw = float(self.vars['u_vram'].get() or 96)
+        except (TypeError, ValueError):
+            raw = 96.0
+        if raw < 90 and raw <= total - rsv + 1e-6:
+            src_ = f'手动上限 {raw:.1f}'
+        else:
+            src_ = f'总 {total:.1f} − 预留 {rsv:.1f}'
+        tip = (('96=不设限 · ' if raw >= 90 else '')
+               + f'生效 {eff:.1f}GiB({src_};'
+               + ('浏览器/桌面常驻' if rm == RUN_DAILY else '独占 GPU') + ')')
+        self.vram_hint.config(text=tip)
+
     def _upd_seg(self, *_):
         """分段秒数输入框旁的动态提示。"""
         if not hasattr(self, 'seg_hint'):
             return
+        self._upd_vram_hint()
         if self.vars['mode'].get() == 'fi':
             # 插帧永远整片单趟:流式处理显存恒定,分段无益还丢接缝帧
             self.seg_spin.state(['disabled'])
@@ -2404,7 +2551,7 @@ class App:
             s = float(self.vars['u_scale'].get())
             w = round(self.info['width'] * s / 2) * 2
             h = round(self.info['height'] * s / 2) * 2
-            sec = auto_seg_seconds(float(self.vars['u_vram'].get() or 96),
+            sec = auto_seg_seconds(self._vram_effective(),
                                    self._gpu_idx(), w, h)
             msg = prefix + f'0=自动 ≈{sec}s/段'
             if self.info.get('duration'):
@@ -2417,6 +2564,7 @@ class App:
         """调优预设的动态提示 + 自定义行显隐 + 验证状态。"""
         if not hasattr(self, 'tune_hint'):
             return
+        self._upd_vram_hint()
         cache = get_tune_cache()
         if cache and cache.get('ok'):
             vtag = f"✓已验证({cache.get('checked_at', '')}) · "
@@ -2425,11 +2573,13 @@ class App:
         else:
             vtag = ''
         preset = self.vars['tune'].get()
-        vram = gpu_vram_gb(self._gpu_idx())
+        vram = self._vram_effective()
+        mpx = self._out_mpx()
         if preset == TUNE_PRESETS[2]:                    # 保守省显存
             self.tune_custom.pack(fill='x', pady=(0, 4))
             self.tune_hint.config(
-                text=vtag + f'块33+VAE上限{max(2, int(vram * 0.4))}G+tile 512/384 · 低显存救急(慢~2x)',
+                text=vtag + f'块33+VAE上限{max(2, int(vram * 0.4))}G+tile 512/384 · 省显存档'
+                            f'(大输出/显存紧时比原生更快)',
                 foreground=GOLD)
             return
         if preset == TUNE_PRESETS[3]:                    # 自定义
@@ -2441,25 +2591,23 @@ class App:
         if preset == TUNE_PRESETS[1]:                    # 原生
             self.tune_hint.config(text=vtag + '不注入 · 引擎出厂参数(块121/tile640-480)', foreground=TX2)
             return
-        # 自动
-        if vram >= 14:
-            txt = f'显存 {vram:.0f}G ≥ 14G → 保持原生(实测最快,不注入)'
-            col = OK
-        elif vram >= 10:
-            txt = f'显存 {vram:.0f}G → 块49 + VAE上限 {max(2, int(vram - 4))}G'
-            col = GOLD
-        elif vram >= 8:
-            txt = f'显存 {vram:.0f}G → 块33 + VAE上限 {max(2, int(vram - 4))}G + tile 512/384'
-            col = GOLD
-        else:
-            txt = f'显存 {vram:.0f}G → 最保守(块33/上限3G/tile 384/288)'
-            col = GOLD
-        if vram >= 14:
-            self.tune_hint.config(text=vtag + txt, foreground=col)
-        else:
-            # 需要注入的档位才强调验证状态
-            self.tune_hint.config(
-                text=(vtag if vtag else '未验证(首跑自动验/点「测试注入」) · ') + txt, foreground=col)
+        # 自动:与任务实际注入用同一套计算(_tune_now),所见即所跑
+        tune = self._tune_now()
+        if tune is None:
+            if mpx:
+                txt = (f'生效显存 {vram:.1f}G:原生块121 装得下(需≈{_tune_need_gb(mpx, 121):.0f}G)'
+                       f' → 保持原生(不注入)')
+            else:
+                txt = f'生效显存 {vram:.1f}G → 保持原生(不注入;探测到输出后按面积自动判档)'
+            self.tune_hint.config(text=vtag + txt, foreground=OK)
+            return
+        ck = tune.get('PIX_CHUNK')
+        cap = tune.get('VAE_CONV_MAX_MEM')
+        why = (f'输出 {mpx:.1f}MP 原生块121 需≈{_tune_need_gb(mpx, 121):.0f}G > {vram:.1f}G'
+               if mpx else f'尚未探测输出,先按显存 {vram:.1f}G 分档')
+        txt = f'{why} → 块{ck} + VAE上限 {cap}G' + (' + tile 512/384' if tune.get('DEC_TILE') else '')
+        self.tune_hint.config(
+            text=(vtag if vtag else '未验证(首跑自动验/点「测试注入」) · ') + txt, foreground=GOLD)
 
     def _test_tune(self):
         """一键注入实测:后台跑 6 帧真任务,完成后弹窗+更新提示(任意机器可用)。"""
@@ -2494,16 +2642,10 @@ class App:
         enc = 'gpu' if self.vars['enc'].get().startswith('GPU') else 'cpu'
         gpu = self._gpu_idx()
         preset = self.vars['tune'].get()
-        custom = None
-        if preset == TUNE_PRESETS[3]:
-            et = int(float(self.vars['tune_enc'].get() or 512))
-            dt = int(float(self.vars['tune_dec'].get() or 384))
-            custom = {'chunk': int(float(self.vars['tune_chunk'].get() or 33)),
-                      'conv': int(float(self.vars['tune_conv'].get() or 4)),
-                      'enc_tile': et, 'enc_overlap': max(8, et // 8),
-                      'dec_tile': dt, 'dec_overlap': max(8, dt // 8)}
-        tune = tune_settings(preset, custom, gpu,
-                             float(self.vars['u_vram'].get() or 96))
+        run_mode = self.vars['runmode'].get()
+        vram_raw = float(self.vars['u_vram'].get() or 96)
+        vram_eff = run_budget_gb(run_mode, vram_raw, gpu)   # 模式预留已扣掉,后续全用生效值
+        tune = self._tune_now()
         # fps 净化: 空/0/非法值自动回填(输入=探测值或24, 输出=输入×2.5取整), 不让 0 透传进引擎
         try:
             fps_in_v = float(self.vars['f_fps_in'].get() or 0)
@@ -2521,6 +2663,7 @@ class App:
         inputs = self._queue_items()
         return {
             'mode': self.vars['mode'].get(),
+            'run_mode': run_mode,
             'input': inputs[0] if inputs else '',
             'inputs': inputs,
             'trim_frames': int(float(self.vars['trim'].get() or 0)),
@@ -2531,7 +2674,7 @@ class App:
                         'scale': float(self.vars['u_scale'].get() or 2.0),
                         'fps': int(float(self.vars['u_fps'].get() or 24)),
                         'strength': round(float(self.vars['u_strength'].get()), 1),
-                        'vram': float(self.vars['u_vram'].get() or 96),
+                        'vram': vram_eff, 'vram_set': vram_raw,
                         'enc': enc, 'gpu': gpu, 'tune': tune},
             'fi': {'model': FI_ID.get(self.vars['f_model'].get(),
                                       self.vars['f_model'].get()),
@@ -2911,7 +3054,9 @@ def cli_main(argv):
                    help='插帧模型 id: aion-1(推荐)/apo-8/chr-2/apf-2/chf-3')
     p.add_argument('--strength', type=float, default=1.0,
                    help='增强强度 0.5~1.5(默认 1.0)')
-    p.add_argument('--vram', type=float, default=96, help='显存上限 GiB(默认 96=不设限;8G 卡建议 8)')
+    p.add_argument('--vram', type=float, default=96, help='显存上限 GiB(默认 96=不设限;实际再按 --run-mode 预留封顶)')
+    p.add_argument('--run-mode', choices=['daily', 'full'], default='full',
+                   help='daily=日常(总显存−3G 留给浏览器/桌面,子进程降 CPU 优先级) | full=全力(默认,总显存−1G)')
     p.add_argument('--gpu', default='auto', help='auto(默认)或 GPU 驱动号 0/1/…')
     p.add_argument('--tune', choices=['auto', 'native', 'conservative'], default='auto',
                    help='引擎调优预设(默认 auto=按显存自动)')
@@ -2962,18 +3107,33 @@ def cli_main(argv):
         p.print_help()
         return 2
 
+    run_mode = RUN_DAILY if a.run_mode == 'daily' else RUN_FULL
+    gpu_sel = a.gpu if a.gpu == 'auto' else int(a.gpu)
+    vram_eff = run_budget_gb(run_mode, a.vram, gpu_sel)
+    # 自动调优要看输出面积:探测首个文件算一次(失败就退回按显存档位)
+    out_mpx = None
+    if a.mode in ('upscale', 'chain'):
+        try:
+            i0 = probe_video(files[0])
+            ow0 = round(i0['width'] * a.scale / 2) * 2
+            oh0 = round(i0['height'] * a.scale / 2) * 2
+            out_mpx = ow0 * oh0 / 1e6
+        except Exception:
+            out_mpx = None
     tune = tune_settings({'auto': TUNE_PRESETS[0], 'native': TUNE_PRESETS[1],
                           'conservative': TUNE_PRESETS[2]}[a.tune],
-                         None, a.gpu if a.gpu == 'auto' else int(a.gpu), a.vram)
+                         None, gpu_sel, vram_eff, out_mpx)
     params = {
         'mode': a.mode,
+        'run_mode': run_mode,
         'input': files[0],
         'inputs': files,
         'trim_frames': a.trim,
         'seg_seconds': 0 if a.mode == 'fi' else a.seg,
         'upscale': {'model': a.model, 'scale': a.scale,
                     'fps': int(round(a.fps_in or 24)), 'strength': a.strength,
-                    'vram': a.vram, 'enc': a.enc, 'gpu': a.gpu, 'tune': tune},
+                    'vram': vram_eff, 'vram_set': a.vram,
+                    'enc': a.enc, 'gpu': a.gpu, 'tune': tune},
         'fi': {'model': a.fi_model, 'fps_in': a.fps_in or 0, 'fps_out': a.fps_out,
                'slowmo': 1.0, 'instances': 2, 'vram': 0.85,
                'rdt_on': True, 'rdt_sens': 5, 'scene': False,
