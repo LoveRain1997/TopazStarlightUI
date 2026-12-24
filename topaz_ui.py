@@ -27,6 +27,7 @@ UI 为 tkinter(Python 自带),内存占用 ~40MB,无线程阻塞:
 """
 import json
 import hashlib
+import math
 import os
 import re
 import shutil
@@ -259,6 +260,58 @@ def run_budget_gb(run_mode, vram_setting=96, gpu_sel='auto'):
     return round(max(4.0, cap), 1)
 
 
+# ---- 平台目标分辨率 ------------------------------------------------------------
+# 对标视频平台画幅:1080p / 2K / 4K 的短边分别为 1080 / 1440 / 2160,
+# 统一装进 16:9 平台画幅(横屏 1920×1080/2560×1440/3840×2160,竖屏自动旋转)。
+# 按"contain"计算倍率:只保证不超出平台画幅、不拉伸、不浪费像素;
+# 非 16:9 源片(如 768×1376)不会为了凑短边而把长边顶出 3840。
+RESOLUTION_TARGETS = {'1080p': 1080, '2k': 1440, '4k': 2160}
+RESOLUTION_LABELS = {'1080p': '1080p', '2k': '2K', '4k': '4K'}
+
+
+def resolution_short_side(target):
+    """目标参数既支持预设名('1080p'/'2k'/'4k'),也支持短边像素(1080/1440/2160)。"""
+    if isinstance(target, (int, float)):
+        return int(target)
+    key = str(target).strip().lower()
+    if key not in RESOLUTION_TARGETS:
+        raise ValueError(f'未知目标分辨率: {target}')
+    return RESOLUTION_TARGETS[key]
+
+
+def platform_target_frame(target, width, height):
+    """按源片横竖屏返回平台 16:9 目标画幅 (宽, 高)。"""
+    short = resolution_short_side(target)
+    long = int(round(short * 16 / 9 / 2)) * 2
+    return (long, short) if width >= height else (short, long)
+
+
+def resolution_scale(target, width, height):
+    """计算目标分辨率的倍率与输出尺寸。
+    返回 (scale, out_w, out_h, frame_w, frame_h, note)。
+    采用 contain 适配:倍率=min(画幅宽/源宽, 画幅高/源高),保留 4 位小数向下取整,
+    避免四舍五入后超出平台标准画幅;源片已达标取 1x,超过引擎上限取 4x。"""
+    if not width or not height or width <= 0 or height <= 0:
+        raise ValueError('无效的输入分辨率')
+    fw, fh = platform_target_frame(target, width, height)
+    s = min(fw / float(width), fh / float(height))
+    note = ''
+    if s <= 1.0 + 1e-9:
+        s, note = 1.0, '源片已达目标,取 1x'
+    elif s > 4.0:
+        s, note = 4.0, '目标需 >4x,取引擎上限 4x'
+    else:
+        s = math.floor(s * 10000) / 10000
+    ow = int(round(width * s / 2)) * 2
+    oh = int(round(height * s / 2)) * 2
+    # 双偶对齐可能多 2px;若越过平台画幅,回退一档到画幅内
+    while (ow > fw or oh > fh) and s > 1.0:
+        s = round(max(1.0, s - 0.0001), 4)
+        ow = int(round(width * s / 2)) * 2
+        oh = int(round(height * s / 2)) * 2
+    return s, ow, oh, fw, fh, note
+
+
 # ---- 自动调优的工作集估算 ----
 # 2026-12-19 RTX 5080 16G 实测: 输出 2062x3764(7.8MP) + 原生 121 帧时间块, 引擎实际占用 ≈26GiB
 # (专用 14GiB + WDDM 共享/系统内存 12GiB) → Bus Interface Load 100%, GPU 显示 99% 但只有 74W/21% TDP,
@@ -267,6 +320,9 @@ def run_budget_gb(run_mode, vram_setting=96, gpu_sel='auto'):
 SLP_TUNE_BASE_GB = 1.5
 SLP_TUNE_GB_PER_FRAME_MPX = 0.0275
 SLP_TUNE_SAFETY = 1.15
+# 自动档时间块上限(4n+1):低分辨率时在模式预算内主动放大时间块占显存,
+# 而不是一律退回原生 121 让全力/日常模式空着显存。
+SLP_TUNE_CHUNK_MAX = 241
 # 各档注入参数(块必须 4n+1)
 _TUNE_TIER = {
     49: {'PIX_CHUNK': 49},                                              # VAE 上限按预算在下面补
@@ -281,16 +337,41 @@ def _tune_need_gb(out_mpx, chunk):
     return (SLP_TUNE_BASE_GB + SLP_TUNE_GB_PER_FRAME_MPX * out_mpx * chunk) * SLP_TUNE_SAFETY
 
 
-def _tune_tier(vram, out_mpx):
-    """按"时间块工作集装得下"挑最大档;121 装得下返回 None(原生不注入)。"""
-    if _tune_need_gb(out_mpx, 121) <= vram:
+def _fit_chunk_for_budget(vram, out_mpx):
+    """按模式生效显存预算选最大可用时间块(4n+1, 5~241)。
+    低分辨率也主动用预算放大块,全力 vs 日常会得到不同块大小;
+    绝不超出预算估算(含 15% 安全余量)。"""
+    if not out_mpx or out_mpx <= 0:
         return None
-    for chunk in (49, 33):
-        if _tune_need_gb(out_mpx, chunk) <= vram:
-            t = dict(_TUNE_TIER[chunk])
-            t['VAE_CONV_MAX_MEM'] = max(2, int(vram - 4))
-            return t
-    return dict(_TUNE_TIER[0])
+    raw = (vram / SLP_TUNE_SAFETY - SLP_TUNE_BASE_GB) / \
+          (SLP_TUNE_GB_PER_FRAME_MPX * out_mpx)
+    chunk = min(SLP_TUNE_CHUNK_MAX, int(raw))
+    if chunk < 5:
+        return 5
+    chunk = ((chunk - 1) // 4) * 4 + 1
+    return max(5, min(SLP_TUNE_CHUNK_MAX, chunk))
+
+
+def _tune_tier(vram, out_mpx):
+    """已知输出面积:按模式生效预算挑最大安全时间块。
+    旧版 121 装得下就返回原生,导致低分辨率(1080p/2K)只占 7~10G,
+    全力与日常几乎无差;现在在预算内放大块(可达 241),低分辨率也能吃满对应预算。"""
+    chunk = _fit_chunk_for_budget(vram, out_mpx)
+    if chunk is None:
+        return None
+    if chunk >= 121:
+        if chunk == 121:
+            return None                         # 恰好原生块,不注入
+        return {'PIX_CHUNK': chunk, 'VAE_CONV_MAX_MEM': max(2, int(vram - 4))}
+    if chunk >= 49:
+        return {'PIX_CHUNK': chunk, 'VAE_CONV_MAX_MEM': max(2, int(vram - 4))}
+    if chunk >= 33:
+        return {'PIX_CHUNK': chunk, 'VAE_CONV_MAX_MEM': max(2, int(vram - 4)),
+                'ENC_TILE': 512, 'ENC_OVERLAP': 64,
+                'DEC_TILE': 384, 'DEC_OVERLAP': 48}
+    return {'PIX_CHUNK': chunk, 'VAE_CONV_MAX_MEM': max(2, int(vram - 4)),
+            'ENC_TILE': 384, 'ENC_OVERLAP': 48,
+            'DEC_TILE': 288, 'DEC_OVERLAP': 36}
 
 
 def tune_settings(preset, custom=None, gpu_sel='auto', vram_setting=96, out_mpx=None):
@@ -1308,8 +1389,8 @@ def job_worker(job):
     """多文件队列:逐个文件跑完整管线;单文件失败记日志并继续下一个。"""
     def 处理单个(src_str):
         """处理一个文件。返回 'done' / 'failed' / 'cancelled'。"""
-        p = job.params
-        up, fi, out_cfg = p.get('upscale', {}), p.get('fi', {}), p.get('out', {})
+        p = dict(job.params)
+        up, fi, out_cfg = dict(p.get('upscale', {})), p.get('fi', {}), p.get('out', {})
         mode = p.get('mode', 'upscale')
 
         src = Path(src_str).resolve()          # CLI 可能传相对路径,引擎子进程 cwd 不同,必须绝对
@@ -1319,19 +1400,6 @@ def job_worker(job):
         prefix = (out_cfg.get('prefix') or '').strip()
         if out_cfg.get('date_sub'):
             out_dir = out_dir / datetime.now().strftime('%Y-%m-%d')
-        # 输出命名: 源文件名_处理标注.mp4(在原名后追加,不整体重命名)
-        # 标注默认按模式自动生成;用户在「文件名标注」里填了自定义文字则用它
-        if prefix and prefix != 'Topaz':
-            标注 = prefix
-        else:
-            标注 = []
-            if mode in ('upscale', 'chain'):
-                标注.append(f'星光{float(up.get("scale") or 2.0):g}x')
-            if mode in ('fi', 'chain'):
-                标注.append(f'插帧{float(fi.get("fps_out") or 60):g}fps')
-            标注 = '_'.join(标注) or '处理'
-        final = unique_path(out_dir, f'{src.stem}_{标注}')
-        out_dir.mkdir(parents=True, exist_ok=True)
 
         # 试跑裁剪(文件名按输入+帧数确定,中断后可复用)
         work_in = src
@@ -1361,6 +1429,52 @@ def job_worker(job):
         info = job.info
         job.logf(f'[输入] {info["width"]}x{info["height"]} · {info["fps"]:g}fps · '
                  f'{info["frames"]} 帧 · {info["duration"]}s')
+
+        # 目标分辨率按当前输入的实际横竖屏逐文件解析:
+        # 同一队列里横屏/竖屏混排也能各自对齐 16:9 平台画幅(不溢出、不拉伸)
+        if mode in ('upscale', 'chain') and up.get('resolution'):
+            rkey = str(up['resolution']).lower()
+            s_res, ow_r, oh_r, fw_r, fh_r, r_note = resolution_scale(
+                rkey, info['width'], info['height'])
+            up = dict(up)
+            up['scale'] = s_res
+            p['upscale'] = up
+            orient = '竖屏' if info['height'] > info['width'] else '横屏'
+            job.logf(f'[分辨率] 目标 {RESOLUTION_LABELS.get(rkey, rkey)} {orient} '
+                     f'画幅 {fw_r}x{fh_r} → 输出 {ow_r}x{oh_r} ({s_res:g}x)'
+                     + (f' · {r_note}' if r_note else ''))
+
+        # CLI 的 --tune auto/conservative 按当前文件真实输出面积重算;
+        # 队列里横竖屏/画幅混排时不会沿用首个文件过激的时间块档位
+        if mode in ('upscale', 'chain') and p.get('_tune_cli'):
+            sc_t = float(up.get('scale') or 2.0)
+            ow_t = int(round(info['width'] * sc_t / 2)) * 2
+            oh_t = int(round(info['height'] * sc_t / 2)) * 2
+            preset_t = {'auto': TUNE_PRESETS[0], 'native': TUNE_PRESETS[1],
+                        'conservative': TUNE_PRESETS[2]}.get(p.get('_tune_cli'))
+            up = dict(up)
+            up['tune'] = tune_settings(
+                preset_t, None, up.get('gpu', 'auto'),
+                float(up.get('vram') or 96), ow_t * oh_t / 1e6)
+            p['upscale'] = up
+
+        # 输出命名: 源文件名_处理标注.mp4(在原名后追加,不整体重命名)
+        # 标注默认按模式自动生成;用户在「文件名标注」里填了自定义文字则用它
+        if prefix and prefix != 'Topaz':
+            标注 = prefix
+        else:
+            标注 = []
+            if mode in ('upscale', 'chain'):
+                if up.get('resolution'):
+                    rkey = str(up['resolution']).lower()
+                    标注.append(f'星光{RESOLUTION_LABELS.get(rkey, rkey)}')
+                else:
+                    标注.append(f'星光{float(up.get("scale") or 2.0):g}x')
+            if mode in ('fi', 'chain'):
+                标注.append(f'插帧{float(fi.get("fps_out") or 60):g}fps')
+            标注 = '_'.join(标注) or '处理'
+        final = unique_path(out_dir, f'{src.stem}_{标注}')
+        out_dir.mkdir(parents=True, exist_ok=True)
 
         # 分段规划:仅作用于星光超分;插帧永远整片单趟(流式处理+避免接缝丢帧)
         seg_sec = float(p.get('seg_seconds') or 0)
@@ -1628,9 +1742,13 @@ def _validate(params):
     if mode in ('upscale', 'chain'):
         if up.get('model') not in [m for _, m in SLP_MODELS]:
             return '无效的超分模型'
-        s = float(up.get('scale') or 0)
-        if not (1.0 <= s <= 4.0):
-            return '放大倍数需在 1.0 ~ 4.0'
+        if up.get('resolution'):
+            if str(up['resolution']).lower() not in RESOLUTION_TARGETS:
+                return '无效的目标分辨率(支持 1080p / 2k / 4k)'
+        else:
+            s = float(up.get('scale') or 0)
+            if not (1.0 <= s <= 4.0):
+                return '放大倍数需在 1.0 ~ 4.0'
     if mode in ('fi', 'chain'):
         if fi.get('model') not in [m for _, m in FI_MODELS]:
             return '无效的插帧模型'
@@ -1658,8 +1776,8 @@ def _validate(params):
         if not (SLPTUNE_DIR / 'sitecustomize.py').is_file():
             return '缺少 slptune 注入组件(与主程序同目录)'
         chunk = tune.get('PIX_CHUNK')
-        if chunk is not None and not (chunk >= 5 and (chunk - 1) % 4 == 0 and chunk <= 161):
-            return '时间块须为 4n+1(如 33/49/121)且 ≤161'
+        if chunk is not None and not (chunk >= 5 and (chunk - 1) % 4 == 0 and chunk <= SLP_TUNE_CHUNK_MAX):
+            return f'时间块须为 4n+1(如 33/49/121)且 ≤{SLP_TUNE_CHUNK_MAX}'
         for k in ('ENC_TILE', 'DEC_TILE'):
             if tune.get(k) and tune[k] < 128:
                 return 'VAE tile 不得小于 128'
@@ -1881,10 +1999,10 @@ class App:
         self.model_hint.pack(fill='x', pady=(0, 2))
         um.pack(fill='x')
         qrow = self._row(self.p_up, pady=1)
-        ttk.Label(qrow, text='目标:', style='Dim.TLabel').pack(side='left')
-        # 目标按「短边」对齐:1080p=短边1080、2K=短边1440、4K=短边2160。
-        # 横屏 16:9(1920x1080)就是 1920/2560/3840 宽;竖屏(如 832x1480)则对齐到 1080x1920/1440x2560/2160x3840,
-        # 不会再把竖屏按宽 1920 算成 3400+ 高的超大图
+        ttk.Label(qrow, text='平台目标(横竖屏自动):', style='Dim.TLabel').pack(side='left')
+        # 对标视频平台画幅:短边 1080/1440/2160,自动按源片横竖屏选 16:9 平台画幅
+        # (横屏 1920×1080/2560×1440/3840×2160,竖屏 1080×1920/1440×2560/2160×3840);
+        # contain 适配不超框、不拉伸,避免非 16:9 源片被顶出超大尺寸浪费像素
         for txt, tw in (('1080p', 1080), ('2K', 1440), ('4K', 2160)):
             ttk.Button(qrow, text='→' + txt, width=7,
                        command=lambda t=tw: self._set_target(t)).pack(side='left', padx=2)
@@ -2000,7 +2118,7 @@ class App:
         self._row(self.tune_custom,
                   (self._lab(self.tune_custom, '时间块'), {'padx': (0, 6)}),
                   (ttk.Spinbox(self.tune_custom, textvariable=self.vars['tune_chunk'],
-                               from_=5, to=161, increment=4, width=6), {}),
+                               from_=5, to=SLP_TUNE_CHUNK_MAX, increment=4, width=6), {}),
                   (ttk.Label(self.tune_custom, text='帧(4n+1)'), {'padx': (2, 16)}),
                   (ttk.Label(self.tune_custom, text='VAE上限'), {'padx': (0, 6)}),
                   (ttk.Spinbox(self.tune_custom, textvariable=self.vars['tune_conv'],
@@ -2423,23 +2541,17 @@ class App:
         self.vars['u_strength_v'].set(f'{v:.1f}')
 
     def _set_target(self, target_short):
-        """目标按钮:把视频短边放大到 target_short(1080/1440/2160)。
-        横屏对齐宽高里的短边(16:9 即 1920x1080 等),竖屏对齐宽度(1080x1920 等);
-        倍数保留 4 位小数(2 位会因四舍五入差 2px),夹在引擎允许的 1.0~4.0x。"""
+        """目标按钮:对齐平台 1080p/2K/4K 画幅(短边 1080/1440/2160)。
+        按源片横竖屏自动选 16:9 平台画幅(横屏 1920×1080 等,竖屏 1080×1920 等),
+        采用 contain 适配,保留原比例且不超出平台画幅;倍数夹在 1.0~4.0x。"""
         if not self.info or not self.info.get('width') or not self.info.get('height'):
             return
-        short_side = min(self.info['width'], self.info['height'])
-        s = target_short / short_side
-        note = ''
-        if s < 1.0:
-            s, note = 1.0, '(源片短边已≥目标,取最小 1x)'
-        elif s > 4.0:
-            s, note = 4.0, '(目标需>4x,取上限 4x)'
-        s = round(s, 4)
+        s, _ow, _oh, fw, fh, note = resolution_scale(
+            target_short, self.info['width'], self.info['height'])
         self.vars['u_scale'].set(f'{s:.4f}'.rstrip('0').rstrip('.'))
         self._upd_size()
         if note:
-            self.vars['outsize'].set(self.vars['outsize'].get() + ' ' + note)
+            self.vars['outsize'].set(self.vars['outsize'].get() + f' ({note})')
 
     def _upd_size(self, *_):
         if not self.info:
@@ -2584,7 +2696,7 @@ class App:
             return
         if preset == TUNE_PRESETS[3]:                    # 自定义
             self.tune_custom.pack(fill='x', pady=(0, 4))
-            self.tune_hint.config(text=vtag + '块窗须为 4n+1(33/49/121);tile 过大会显存溢出变慢',
+            self.tune_hint.config(text=vtag + f'块窗须为 4n+1(33/49/121~{SLP_TUNE_CHUNK_MAX});tile 过大会显存溢出变慢',
                                   foreground=TX2)
             return
         self.tune_custom.pack_forget()
@@ -2603,9 +2715,16 @@ class App:
             return
         ck = tune.get('PIX_CHUNK')
         cap = tune.get('VAE_CONV_MAX_MEM')
-        why = (f'输出 {mpx:.1f}MP 原生块121 需≈{_tune_need_gb(mpx, 121):.0f}G > {vram:.1f}G'
-               if mpx else f'尚未探测输出,先按显存 {vram:.1f}G 分档')
-        txt = f'{why} → 块{ck} + VAE上限 {cap}G' + (' + tile 512/384' if tune.get('DEC_TILE') else '')
+        use_gb = _tune_need_gb(mpx, ck) if mpx else 0.0
+        if mpx and ck and 121 < ck <= SLP_TUNE_CHUNK_MAX:
+            why = (f'输出 {mpx:.1f}MP · {vram:.1f}G 预算 → 放大块到 {ck}'
+                   f'(估≈{use_gb:.1f}G,吃满对应模式预算)')
+        elif mpx:
+            why = (f'输出 {mpx:.1f}MP 原生块121 需≈{_tune_need_gb(mpx, 121):.1f}G > {vram:.1f}G'
+                   f' → 降到块{ck}(估≈{use_gb:.1f}G)')
+        else:
+            why = f'尚未探测输出,先按显存 {vram:.1f}G 分档 → 块{ck}'
+        txt = f'{why} + VAE上限 {cap}G' + (' + tile 512/384' if tune.get('DEC_TILE') else '')
         self.tune_hint.config(
             text=(vtag if vtag else '未验证(首跑自动验/点「测试注入」) · ') + txt, foreground=GOLD)
 
@@ -3037,14 +3156,20 @@ def cli_main(argv):
                     '直接调用本机 Topaz Video 引擎。默认 超分+插帧,输出到输入文件同目录。',
         epilog='示例:\n'
                '  Topaz星光CLI a.mp4 b.mp4            超分x2+插帧60fps\n'
-               '  Topaz星光CLI 目录 --mode upscale    仅超分一个目录里的全部视频\n'
+               '  Topaz星光CLI 目录 --mode upscale --resolution 4k   目标 4K(横竖屏自动)\n'
+               '  Topaz星光CLI a.mp4 --resolution 1080p --fps-out 60\n'
                '  Topaz星光CLI a.mp4 --scale 1.5 --fps-out 48 --model slm',
         formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('inputs', nargs='*',
                    help='输入视频,可多个;传目录则自动收集其中的视频文件')
     p.add_argument('--mode', choices=['chain', 'upscale', 'fi'], default='chain',
                    help='chain=超分+插帧(默认) | upscale=仅超分 | fi=仅插帧')
-    p.add_argument('--scale', type=float, default=2.0, help='超分倍数 1.0~4.0(默认 2.0)')
+    scale_group = p.add_mutually_exclusive_group()
+    scale_group.add_argument('--scale', type=float, default=None,
+                             help='超分倍数 1.0~4.0(默认 2.0;与 --resolution 二选一)')
+    scale_group.add_argument('--resolution', choices=['1080p', '2k', '4k'],
+                             help='平台目标分辨率:1080p/2k/4k=短边 1080/1440/2160;'
+                                  '按每个输入自动横/竖屏并适配 16:9 平台画幅,保比例、不超框、不浪费像素')
     p.add_argument('--fps-out', type=float, default=60, help='插帧输出帧率(默认 60)')
     p.add_argument('--fps-in', type=float, default=0,
                    help='插帧输入帧率(默认 0=自动探测;chain 模式总是自动)')
@@ -3110,13 +3235,19 @@ def cli_main(argv):
     run_mode = RUN_DAILY if a.run_mode == 'daily' else RUN_FULL
     gpu_sel = a.gpu if a.gpu == 'auto' else int(a.gpu)
     vram_eff = run_budget_gb(run_mode, a.vram, gpu_sel)
+    scale_eff = 2.0 if a.scale is None else a.scale
+    resolution = a.resolution
     # 自动调优要看输出面积:探测首个文件算一次(失败就退回按显存档位)
     out_mpx = None
     if a.mode in ('upscale', 'chain'):
         try:
             i0 = probe_video(files[0])
-            ow0 = round(i0['width'] * a.scale / 2) * 2
-            oh0 = round(i0['height'] * a.scale / 2) * 2
+            if resolution:
+                sc0, *_ = resolution_scale(resolution, i0['width'], i0['height'])
+            else:
+                sc0 = scale_eff
+            ow0 = round(i0['width'] * sc0 / 2) * 2
+            oh0 = round(i0['height'] * sc0 / 2) * 2
             out_mpx = ow0 * oh0 / 1e6
         except Exception:
             out_mpx = None
@@ -3130,7 +3261,9 @@ def cli_main(argv):
         'inputs': files,
         'trim_frames': a.trim,
         'seg_seconds': 0 if a.mode == 'fi' else a.seg,
-        'upscale': {'model': a.model, 'scale': a.scale,
+        '_tune_cli': a.tune,
+        'upscale': {'model': a.model, 'scale': scale_eff,
+                    'resolution': resolution,
                     'fps': int(round(a.fps_in or 24)), 'strength': a.strength,
                     'vram': vram_eff, 'vram_set': a.vram,
                     'enc': a.enc, 'gpu': a.gpu, 'tune': tune},
