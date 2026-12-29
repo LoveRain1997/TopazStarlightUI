@@ -1,7 +1,8 @@
-# Rev.5.17 Topaz 星光独立UI — 使用说明
+# Rev.5.21 Topaz 星光独立UI — 使用说明
 
 | 版本记录 | |
 |---|---|
+| Rev.5.21 \| 2026-12-29 \| 新增 **Fast 3 VAE 混合(实验,仅星光 2.6)**:`slptune/slpfastvae.py` 在 slp-26 runner 构建 VAE 后替换为 slf-3 的 127.1M fp16 蒸馏 VAE(编码+解码/仅编码器/仅解码器),失败自动回退原生 VAE;支持解码后细节柔化(负向 unsharp,强度 0~1 / σ / 微纹理阈值)与大显存禁止 VAE offload;GUI 新增「Fast 3 VAE 混合(实验)」面板,CLI 新增 `--fast-vae` / `--fast-vae-mode` / `--fast-vae-desoft` / `--fast-vae-desoft-sigma` / `--fast-vae-desoft-thresh` / `--vae-no-offload`;注入通过已有 PYTHONPATH+sitecustomize 导入,不向 Topaz 引擎目录写 `.pth`。需 Topaz 引擎 20261208.0+(带 `models/slf3`),旧引擎会提示并回退。同步修正 FFmpeg/FFprobe 路径发现:引擎根目录、`bin\` 子目录、系统 PATH 逐级回退,引擎设置校验与提示同步更新 | |
 | Rev.5.20 \| 2026-12-21 \| 自动调优改为**按运行模式的生效显存预算吃满**:旧版低分辨率(1080p/2K)时要么保持原生块121(仅占约7~10G)要么直接降到49/33,全力与日常模式几乎无差;现在按预算反算最大安全时间块(4n+1,上限241)并注入,估算工作集贴近对应模式预算(含15%余量):1080p 日常块169≈12.8G / 全力块197≈14.6G;2K 日常块93≈12.6G / 全力块113≈14.9G;4K 日常块41≈12.4G+tile512/384 / 全力块49≈14.5G;VAE上限与tile回退随预算保留;自定义/校验上限同步241;CLI `--tune auto` 仍按每个文件实际输出面积与模式预算重算 | |
 | Rev.5.19 \| 2026-12-21 \| 完善 1080p/2K/4K 平台分辨率:①GUI 目标按钮与 CLI 新增 `--resolution 1080p\|2k\|4k` 统一按**视频平台 16:9 画幅 contain 适配**(短边 1080/1440/2160;横屏 1920×1080/2560×1440/3840×2160,竖屏 1080×1920/1440×2560/2160×3840),按源片横竖屏自动选择,保持原比例且不超出平台画幅——例如 768×1376 选 4K 输出 2144×3840(不再为了凑短边顶到 2160×3870);②CLI 的 `--resolution` 与 `--scale` 二选一,多文件队列逐文件探测横竖屏并各自计算倍率,横竖屏混排也正确;自动调优按每个文件真实输出面积重算,避免队列混排时沿用首个文件过激档位;③倍率保留 4 位向下取整并双偶对齐,不超框、不浪费像素;源片已达标取 1x,目标需 >4x 取 4x 上限并提示 | |
 | Rev.5.18 \| 2026-12-19 \| 新增「运行模式」:**日常(浏览器常驻,留显存给桌面)** ↔ **全力(独占 GPU,跑满)**——①显存预算 = min(显存上限, 总显存 − 模式预留),日常预留 3.0GiB、全力只留 1.0GiB 给 DWM 合成,`--max-gpu-mem`/自动分段/自动调优统一用生效预算,不再出现「设 15G 结果把 16G 卡撑爆走 PCIe」;②日常模式下 neuroserver/ffmpeg 子进程降为 BelowNormal CPU 优先级,日常用浏览器更跟手;③**自动调优改为按输出面积挑时间块**:用实测拟合的工作集 ≈ 1.5 + 0.0275×输出百万像素×块帧数(GiB) 判定原生块 121 装不装得下(16G 卡输出 2062×3764/7.8MP 时原生实测占用 ≈26GiB:专用 14 + WDDM 共享 12,GPU 99% 但功耗仅 74W/21% TDP、VAE 编解码占 83% 时间),装不下就依次降块 49 → 33 并封 VAE 上限/缩 tile;CLI 加 `--run-mode daily\|full`(默认 full);④提示行实时显示「生效 xx GiB(总 − 预留)」与自动判档依据,与任务实际注入同一份计算(_tune_now),所见即所跑 |
@@ -63,13 +64,16 @@ Topaz星光CLI.exe a.mp4 --mode upscale          # 仅超分
 Topaz星光CLI.exe a.mp4 --mode upscale --resolution 4k  # 目标 4K(按横/竖屏自动对齐平台画幅)
 Topaz星光CLI.exe a.mp4 --resolution 1080p --fps-out 60
 Topaz星光CLI.exe a.mp4 --scale 1.5 --fps-out 48 --model slm
+Topaz星光CLI.exe a.mp4 --mode upscale --fast-vae --fast-vae-desoft 0.35 --fast-vae-desoft-thresh 0.5
 Topaz星光CLI.exe --check                       # 引擎环境检测(JSON 风格文本)
 Topaz星光CLI.exe a.mp4 --json                  # 结果以 JSON 输出(便于 AI/程序解析)
 ```
 
 - 常用选项:`--mode chain|upscale|fi`、`--scale 2.0` 或 `--resolution 1080p|2k|4k`(二选一;后者按每个输入自动横竖屏并 contain 适配平台 16:9 画幅,不超框不拉伸)、`--fps-out 60`、`--model slp-26|slm|astra…`、
   `--fi-model aion-1|apo-8|…`、`--strength`、`--vram`、`--run-mode daily|full`(默认 full)、`--gpu auto|0|1`、`--tune auto|native|conservative`、
-  `--seg 秒`、`--trim 帧`、`--enc gpu|cpu`、`--out 目录`、`--shutdown`、`--json`
+  `--seg 秒`、`--trim 帧`、`--enc gpu|cpu`、`--out 目录`、`--shutdown`、`--json`、
+  `--fast-vae`(Fast 3 VAE 混合,仅 slp-26)、`--fast-vae-mode both|encoder|decoder`、`--fast-vae-desoft 0~1`(解码柔化强度)、
+  `--fast-vae-desoft-sigma`(默认1.2)、`--fast-vae-desoft-thresh`(默认0)、`--vae-no-offload`
 - 输出固定在**输入文件同目录**(不建日期子文件夹),命名 `原名_星光2x_插帧60fps.mp4`,重名自动 _2
 - 多文件/队列逐个处理,单个失败自动继续;`--json` 时过程静默、只输出最终 JSON
 - 退出码:0=全部成功,3=有失败,2=参数/输入错误
@@ -92,7 +96,7 @@ python topaz_ui.py            # 源码运行(需 Python 3.10+,纯标准库)
 
 自动检测顺序:手动配置 → 注册表 InstallDir → 常见安装路径(C/D/E 盘)。模型库另按盘符扫 ProgramData。都失败时点标题栏「**引擎设置…**」:
 
-- **安装目录**:选 Topaz Video 所在目录,须含 `neuroserver\neuroserver.exe` 与 `ffmpeg.exe`(对话框实时校验,绿 ✓ / 红 ✗)
+- **安装目录**:选 Topaz Video 所在目录,须含 `neuroserver\neuroserver.exe` 与 `ffmpeg.exe`(ffmpeg 在根目录或 `bin\` 均可;也支持系统 PATH 回退,对话框实时校验,绿 ✓ / 红 ✗)
 - **模型库**:选含 `slp26\` 或 `slp25\` 的 models 目录(星光权重所在)
 - 「保存」持久记忆到 config.json(下次启动直接用);「恢复自动检测」清掉手动配置
 - **无效手动路径自动回退**:手填的目录失效(比如 Topaz 被移动/卸载)时不卡死,自动落回注册表/常见路径检测
@@ -158,6 +162,27 @@ python topaz_ui.py            # 源码运行(需 Python 3.10+,纯标准库)
 
 命令行 `python topaz_ui.py --check` 也会输出调优注入验证状态与 slptune 组件在位情况。
 
+### 4.2 Fast 3 VAE 混合(实验,仅星光 2.6)
+
+Topaz 新引擎同时带 `slp-26`(标准 250.6M bf16 VAE)与 `slf-3`(Fast 3,127.1M fp16 蒸馏 VAE)。二者共用同一套 DiT 权重与 latent 空间,因此可以:
+
+```
+slp-26 采样/扩散  +  slf-3 轻量 VAE 编码/解码
+```
+
+- **注入方式**:仍走 `PYTHONPATH` + `slptune/sitecustomize.py` → 自动导入同目录的 `slpfastvae.py`;它钩住 `models.slp25` runner 的 `_ensure_vae_decoder`,在原生 VAE 构建完成后用 `slf-3` runner 提取轻量 VAE 替换,适配 fp16/bf16 与 `progress_fn`。**不向 Topaz 安装目录写 `.pth` 或任何文件**;任何异常只打 `[fast-vae]` 日志并保留原生 VAE。
+- **GUI**:超分参数面板下的「Fast 3 VAE 混合(实验 · 仅星光 2.6)」:
+  - `启用 Fast 3 VAE`:替换编码+解码(推荐) / 仅编码器 / 仅解码器
+  - `解码柔化`:Fast 3 VAE 解码输出偏锐时可开;输出 `out - w*(out - blur(out))`(逐帧 2D 高斯,默认 σ=1.2,`微纹理阈值` >0 时只衰减低幅微纹理、保护强边缘);强度先试 0.2~0.5
+  - `禁止 VAE offload(大显存)`:把 VAE/中间张量固定在 cuda:0,不搬 CPU(大显存实验项)
+- **CLI**:
+  ```bat
+  Topaz星光CLI.exe a.mp4 --mode upscale --fast-vae
+  Topaz星光CLI.exe a.mp4 --mode upscale --fast-vae --fast-vae-mode both --fast-vae-desoft 0.35 --fast-vae-desoft-thresh 0.5
+  ```
+- **引擎要求**:Topaz 引擎 `20261208.0` 及以上才包含 `models/slf3` 与可替换 VAE。本机旧引擎(如 `20260809.0`)会提示「未检测到 slf3 模块」并自动回退原生 VAE,不报错、不影响出片;`--check` / GUI 提示行会显示 `Fast VAE 引擎模块(slf3)` 状态。
+- **注意**:Fast VAE 只对 `slp-26` 生效;实验特性,建议先用 `--trim 10` 对比画质/速度再正式跑。
+
 ## 五、每种模式的内部流程
 
 | 模式 | 引擎调用 | 音轨 |
@@ -213,7 +238,7 @@ pyinstaller --onefile --windowed --name "Topaz星光UI" --add-data "%CD%\slptune
 ## 九、项目仓库与致谢
 
 本项目自 Rev.5.1 起由独立 git 仓库管理(`TopazStarlightUI\.git`,main 分支):
-入库 `topaz_ui.py`(全部源码)、`slptune/sitecustomize.py`(引擎调优注入器)、`打包.bat`、`启动星光UI.bat`、`README.md`;
+入库 `topaz_ui.py`(全部源码)、`slptune/sitecustomize.py` + `slptune/slpfastvae.py`(引擎调优/Fast 3 VAE 注入器)、`打包.bat`、`启动星光UI.bat`、`README.md`;
 不入库 exe 与 config.json(构建产物/本地状态,可随时重建)。上级 Downloads 仓库的 md 白名单机制照常生效。
 
 **致谢**(排名不分先后):

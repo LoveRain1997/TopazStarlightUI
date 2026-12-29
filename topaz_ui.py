@@ -110,9 +110,27 @@ def _cfg_engine():
         return {}
 
 
+def _engine_tool_candidates(root, name):
+    """引擎目录里的工具候选:根目录、bin\\ 子目录(不同 Topaz 版本布局不同)。"""
+    p = Path(root)
+    return [p / name, p / 'bin' / name]
+
+
+def _find_tool_in(root, name):
+    if not root:
+        return None
+    for c in _engine_tool_candidates(root, name):
+        if c.is_file():
+            return c
+    return None
+
+
 def _valid_install(p):
-    return bool(p) and (Path(p) / 'neuroserver' / 'neuroserver.exe').is_file() \
-        and (Path(p) / 'ffmpeg.exe').is_file()
+    if not p:
+        return False
+    p = Path(p)
+    return (p / 'neuroserver' / 'neuroserver.exe').is_file() \
+        and _find_tool_in(p, 'ffmpeg.exe') is not None
 
 
 def _valid_model_store(p):
@@ -235,6 +253,14 @@ FI_DISP = {mid: disp for disp, mid in FI_MODELS}
 #      tile 1024 → 显存打满爬行。大输出(≥4MP)时原生块会超显存走 PCIe, 自动策略改按工作集挑档。 ----
 
 TUNE_PRESETS = ['自动 (按显存,推荐)', '原生默认 (不注入)', '保守省显存', '自定义']
+
+# ---- Fast 3 VAE 混合(实验): slp-26 采样 + slf-3 轻量 VAE 编解码 ----
+# slp-26 与 slf-3 共用 DiT 权重/latent 空间,但 slp-26 标准 VAE 是 250.6M bf16,
+# slf-3 蒸馏 VAE 是 127.1M fp16。slpfastvae.py 在 runner 构建完 VAE 后替换,
+# 失败自动回退原生 VAE。需要 Topaz 引擎 20261208.0+ (含 models/slf3)。
+FAST_VAE_MODES = [('编码+解码 (推荐)', 'both'), ('仅编码器', 'encoder'), ('仅解码器', 'decoder')]
+FAST_VAE_MODE_ID = {d: m for d, m in FAST_VAE_MODES}
+FAST_VAE_MODE_DISP = {m: d for d, m in FAST_VAE_MODES}
 
 # ---- 运行模式: 决定给桌面/浏览器留多少显存 ----
 # 日常: 浏览器/桌面常驻, 显存预算 = 总显存 − 3.0G(渲染不能把显存占满, 否则浏览器被挤到系统内存);
@@ -418,12 +444,21 @@ def tune_settings(preset, custom=None, gpu_sel='auto', vram_setting=96, out_mpx=
     return out or None
 
 
+def _ensure_slptune_path(env):
+    """把 slptune 目录放进子进程 PYTHONPATH(不重复追加)。"""
+    p = str(SLPTUNE_DIR)
+    old = env.get('PYTHONPATH') or ''
+    parts = [x for x in old.split(os.pathsep) if x]
+    if p not in parts:
+        env['PYTHONPATH'] = p + (os.pathsep + old if old else '')
+    return True
+
+
 def _apply_tune_env(env, settings):
     """把 tune_settings 结果写进子进程 env(PYTHONPATH + SLPTUNE_*)。"""
     if not settings or not (SLPTUNE_DIR / 'sitecustomize.py').is_file():
         return False
-    env['PYTHONPATH'] = str(SLPTUNE_DIR) + (
-        os.pathsep + env['PYTHONPATH'] if env.get('PYTHONPATH') else '')
+    _ensure_slptune_path(env)
     m = {'PIX_CHUNK': 'SLPTUNE_PIX_CHUNK', 'PIX_OVERLAP': 'SLPTUNE_PIX_OVERLAP',
          'VAE_CONV_MAX_MEM': 'SLPTUNE_VAE_CONV_MAX_MEM',
          'ENC_TILE': 'SLPTUNE_ENC_TILE', 'ENC_OVERLAP': 'SLPTUNE_ENC_OVERLAP',
@@ -432,6 +467,53 @@ def _apply_tune_env(env, settings):
     for k, v in settings.items():
         env[m[k]] = str(v)
     return True
+
+
+_FASTVAE_ENV_KEYS = (
+    'SLPTUNE_FAST_VAE', 'SLPTUNE_FAST_VAE_MODE',
+    'SLPTUNE_FAST_VAE_DESOFT', 'SLPTUNE_FAST_VAE_DESOFT_SIGMA',
+    'SLPTUNE_FAST_VAE_DESOFT_THRESH', 'SLPTUNE_VAE_NO_OFFLOAD',
+)
+
+
+def _clear_fast_vae_env(env):
+    for k in _FASTVAE_ENV_KEYS:
+        env.pop(k, None)
+
+
+def _apply_fast_vae_env(env, fv):
+    """把 Fast VAE 混合配置写进子进程 env。返回 (ok, detail)。
+    与调优注入共用 slptune/sitecustomize.py → slpfastvae.py,不向引擎目录写 .pth。"""
+    if not fv or not fv.get('enabled'):
+        return False, '未启用'
+    if not (SLPTUNE_DIR / 'sitecustomize.py').is_file() \
+            or not (SLPTUNE_DIR / 'slpfastvae.py').is_file():
+        return False, '缺少 slptune/slpfastvae.py 注入组件'
+    mode = str(fv.get('mode') or 'both').strip().lower()
+    if mode not in ('both', 'encoder', 'decoder'):
+        mode = 'both'
+    _ensure_slptune_path(env)
+    env['SLPTUNE_FAST_VAE'] = '1'
+    env['SLPTUNE_FAST_VAE_MODE'] = mode
+    if fv.get('desoft_on'):
+        amt = max(0.0, min(1.0, float(fv.get('desoft') or 0.0)))
+        sigma = max(0.3, min(6.0, float(fv.get('sigma') or 1.2)))
+        thresh = max(0.0, float(fv.get('thresh') or 0.0))
+        env['SLPTUNE_FAST_VAE_DESOFT'] = f'{amt:.3f}'
+        env['SLPTUNE_FAST_VAE_DESOFT_SIGMA'] = f'{sigma:.3f}'
+        env['SLPTUNE_FAST_VAE_DESOFT_THRESH'] = f'{thresh:.4f}'
+        detail = f'模式={mode} | 解码柔化={amt:.2f} σ={sigma:.2f} 阈值={thresh:.3f}'
+    else:
+        for k in ('SLPTUNE_FAST_VAE_DESOFT', 'SLPTUNE_FAST_VAE_DESOFT_SIGMA',
+                  'SLPTUNE_FAST_VAE_DESOFT_THRESH'):
+            env.pop(k, None)
+        detail = f'模式={mode} | 解码柔化=关闭'
+    if fv.get('no_offload'):
+        env['SLPTUNE_VAE_NO_OFFLOAD'] = '1'
+        detail += ' | 禁止 VAE offload'
+    else:
+        env.pop('SLPTUNE_VAE_NO_OFFLOAD', None)
+    return True, detail
 
 
 # ---- 调优可注入性验证(任意机器一键测试 + 首跑自检 + 签名缓存) -----------------
@@ -540,14 +622,34 @@ def verify_tune(log=print):
         shutil.rmtree(tmp, ignore_errors=True)
 
 
+def fast_vae_supported():
+    """当前引擎是否带 slf3 模块(Topaz 20261208.0+ 才有 Fast 3 VAE 可替换)。"""
+    if not INSTALL:
+        return False
+    ns = INSTALL / 'neuroserver'
+    if not (ns / 'Lib' / 'site-packages').is_dir():
+        return False
+    models = ns / 'models'
+    if (models / 'slf3').is_dir():
+        return True
+    try:
+        return any(p.name.lower().startswith('slf3') for p in models.iterdir())
+    except OSError:
+        return False
+
+
 def engine_status():
+    ff, fp = _ff()
     return {
         'install': str(INSTALL) if INSTALL else None,
         'neuroserver': str(INSTALL / 'neuroserver' / 'neuroserver.exe') if INSTALL else None,
-        'ffmpeg': str(INSTALL / 'ffmpeg.exe') if INSTALL else None,
+        'ffmpeg': ff or None,
+        'ffprobe': fp or None,
         'model_store': str(MODEL_STORE) if MODEL_STORE else None,
         'slp26_ready': bool(MODEL_STORE and (MODEL_STORE / 'slp26').is_dir()),
         'model_meta': str(MODEL_META) if MODEL_META else None,
+        'fast_vae_engine': bool(fast_vae_supported()),
+        'fast_vae_component': bool((SLPTUNE_DIR / 'slpfastvae.py').is_file()),
         'gpus': GPUS,
         'errors': _engine_errors(),
         'ok': bool(INSTALL and MODEL_STORE and MODEL_META),
@@ -557,7 +659,7 @@ def engine_status():
 def _engine_errors():
     errs = []
     if not INSTALL:
-        errs.append('未找到 Topaz Video 安装目录(需要 neuroserver\\neuroserver.exe 与 ffmpeg.exe)')
+        errs.append('未找到 Topaz Video 安装目录(需要 neuroserver\\neuroserver.exe 与 ffmpeg.exe,ffmpeg.exe 可在根目录或 bin\\)')
     else:
         if not MODEL_STORE:
             errs.append('未找到模型库(需含 slp26/ 的 models\\models 目录,先在 Topaz GUI 下载过星光模型)')
@@ -571,7 +673,12 @@ def _engine_errors():
 # ===========================================================================
 
 def _ff():
-    return str(INSTALL / 'ffmpeg.exe'), str(INSTALL / 'ffprobe.exe')
+    """返回 (ffmpeg, ffprobe) 路径:优先引擎根目录/bin,再回退系统 PATH。"""
+    ff = _find_tool_in(INSTALL, 'ffmpeg.exe') if INSTALL else None
+    fp = _find_tool_in(INSTALL, 'ffprobe.exe') if INSTALL else None
+    ff = ff or shutil.which('ffmpeg') or ''
+    fp = fp or shutil.which('ffprobe') or ''
+    return str(ff), str(fp)
 
 
 def _probe_candidates():
@@ -584,16 +691,21 @@ def _probe_candidates():
         sysp = Path(sysp).resolve()
         if not (INSTALL and str(sysp).lower().startswith(str(INSTALL).lower())):
             cands.append(('系统ffprobe(PATH)', str(sysp)))
-    if INSTALL and (INSTALL / 'ffprobe.exe').is_file():
-        cands.append(('Topaz ffprobe', str(INSTALL / 'ffprobe.exe')))
+    if INSTALL:
+        for fp in _engine_tool_candidates(INSTALL, 'ffprobe.exe'):
+            if fp.is_file():
+                cands.append(('Topaz ffprobe', str(fp)))
     return cands
 
 
 def _ffmpeg_parse_candidates():
     """可用于 `ffmpeg -i` 解析的候选 (来源标签, 路径): Topaz ffmpeg 优先, 系统兜底。"""
     cands = []
-    if INSTALL and (INSTALL / 'ffmpeg.exe').is_file():
-        cands.append(('Topaz ffmpeg', str(INSTALL / 'ffmpeg.exe')))
+    if INSTALL:
+        for fp in _engine_tool_candidates(INSTALL, 'ffmpeg.exe'):
+            if fp.is_file():
+                label = 'Topaz ffmpeg' if fp.parent == INSTALL else 'Topaz ffmpeg (bin)'
+                cands.append((label, str(fp)))
     sysf = shutil.which('ffmpeg')
     if sysf:
         sysf = str(Path(sysf).resolve())
@@ -1040,6 +1152,24 @@ def run_upscale(job, in_path, out_path, p, pbase=0.0, pspan=100.0):
         if applied:
             job.logf('[调优] ' + ', '.join(f'{k}={v}' for k, v in tune.items())
                      + ' (sitecustomize 注入)')
+
+    fv = p.get('fast_vae') or {}
+    if fv.get('enabled'):
+        if model != 'slp-26':
+            _clear_fast_vae_env(env)
+            job.logf('[FastVAE] ⚠ Fast 3 VAE 混合仅支持星光 2.6 (slp-26),本次按原生运行')
+        else:
+            fv_ok, fv_detail = _apply_fast_vae_env(env, fv)
+            if fv_ok:
+                job.logf(f'[FastVAE] 启用 slp-26 采样 + slf-3 轻量 VAE 混合 ({fv_detail})')
+                if not fast_vae_supported():
+                    job.logf('[FastVAE] ⚠ 当前引擎未检测到 slf3 模块(需 20261208.0+),'
+                             '实际运行会自动回退原生 VAE')
+            else:
+                _clear_fast_vae_env(env)
+                job.logf(f'[FastVAE] ⚠ {fv_detail},回退原生 VAE')
+    else:
+        _clear_fast_vae_env(env)
 
     proc = _popen(cmd, env, cwd=str(ns_dir), job=job)
     _consume(proc, job, 0, '超分', keyset='ns', pbase=pbase, pspan=pspan)
@@ -1784,6 +1914,28 @@ def _validate(params):
         if tune.get('ENC_OVERLAP', 0) >= tune.get('ENC_TILE', 1 << 30) or \
            tune.get('DEC_OVERLAP', 0) >= tune.get('DEC_TILE', 1 << 30):
             return 'tile 重叠须小于 tile 本身'
+    fv = up.get('fast_vae') or {}
+    if fv.get('enabled'):
+        if up.get('model') != 'slp-26':
+            return 'Fast 3 VAE 混合仅支持星光 2.6 (slp-26)'
+        if not (SLPTUNE_DIR / 'sitecustomize.py').is_file() \
+                or not (SLPTUNE_DIR / 'slpfastvae.py').is_file():
+            return '缺少 slptune/slpfastvae.py 注入组件'
+        if fv.get('mode') not in ('both', 'encoder', 'decoder'):
+            return '无效的 Fast VAE 模式'
+        if fv.get('desoft_on'):
+            try:
+                amt = float(fv.get('desoft', 0))
+                sigma = float(fv.get('sigma', 1.2))
+                thresh = float(fv.get('thresh', 0))
+            except (TypeError, ValueError):
+                return 'Fast VAE 柔化参数无效'
+            if not (0.0 <= amt <= 1.0):
+                return 'Fast VAE 柔化强度需在 0 ~ 1'
+            if not (0.3 <= sigma <= 6.0):
+                return 'Fast VAE 柔化 σ 需在 0.3 ~ 6.0'
+            if thresh < 0:
+                return 'Fast VAE 柔化阈值不能为负'
     return None
 
 
@@ -1889,6 +2041,13 @@ class App:
         v['tune_conv'] = tk.StringVar(value='4')
         v['tune_enc'] = tk.StringVar(value='512')
         v['tune_dec'] = tk.StringVar(value='384')
+        v['fv_enable'] = tk.BooleanVar(value=False)
+        v['fv_mode'] = tk.StringVar(value=FAST_VAE_MODES[0][0])
+        v['fv_desoft_on'] = tk.BooleanVar(value=False)
+        v['fv_desoft'] = tk.StringVar(value='0.35')
+        v['fv_sigma'] = tk.StringVar(value='1.2')
+        v['fv_thresh'] = tk.StringVar(value='0.0')
+        v['fv_no_offload'] = tk.BooleanVar(value=False)
         v['outsize'] = tk.StringVar(value='')
         v['status'] = tk.StringVar(value='')
         return v
@@ -2033,6 +2192,36 @@ class App:
                   (ttk.Label(self.p_up, text='与视频实际帧率一致', style='Dim.TLabel'),
                    {'padx': (6, 0)}),
                   pady=4)
+
+        # -- Fast 3 VAE 混合(实验,挂超分参数下,切到插帧模式自动隐藏) --
+        fv_lf = ttk.Labelframe(self.p_up, text=' Fast 3 VAE 混合 (实验 · 仅星光 2.6) ')
+        fv_lf.pack(fill='x', pady=(4, 2))
+        self._row(fv_lf,
+                  (ttk.Checkbutton(fv_lf, text='启用 Fast 3 VAE (slp-26 采样 + slf-3 轻量 VAE)',
+                                   variable=self.vars['fv_enable'], command=self._upd_fv), {}),
+                  (ttk.Label(fv_lf, text='模式'), {'padx': (14, 4)}),
+                  (ttk.Combobox(fv_lf, textvariable=self.vars['fv_mode'], state='readonly',
+                                width=18, values=[d for d, _ in FAST_VAE_MODES]), {}),
+                  (ttk.Checkbutton(fv_lf, text='禁止 VAE offload(大显存)',
+                                   variable=self.vars['fv_no_offload']), {'padx': (14, 0)}),
+                  pady=3)
+        self._row(fv_lf,
+                  (ttk.Checkbutton(fv_lf, text='解码柔化',
+                                   variable=self.vars['fv_desoft_on'], command=self._upd_fv), {}),
+                  (ttk.Label(fv_lf, text='强度 0~1'), {'padx': (8, 4)}),
+                  (ttk.Spinbox(fv_lf, textvariable=self.vars['fv_desoft'],
+                               from_=0.0, to=1.0, increment=0.05, width=6), {}),
+                  (ttk.Label(fv_lf, text='σ'), {'padx': (12, 4)}),
+                  (ttk.Spinbox(fv_lf, textvariable=self.vars['fv_sigma'],
+                               from_=0.3, to=6.0, increment=0.1, width=6), {}),
+                  (ttk.Label(fv_lf, text='微纹理阈值(0=关)'), {'padx': (12, 4)}),
+                  (ttk.Spinbox(fv_lf, textvariable=self.vars['fv_thresh'],
+                               from_=0.0, to=5.0, increment=0.1, width=6), {}),
+                  pady=1)
+        self.fv_hint = ttk.Label(fv_lf, text='', style='Dim.TLabel',
+                                 wraplength=780, justify='left')
+        self.fv_hint.pack(fill='x', pady=(0, 3))
+        self._upd_fv()
 
         # -- 插帧参数 --
         self.p_fi = ttk.Labelframe(main, text=' 插帧参数 ')
@@ -2266,6 +2455,19 @@ class App:
                 self.vars['enc'].set(
                     'GPU (h264_nvenc 快)' if v == 'gpu'
                     else 'CPU (h264_mf 兼容)' if v == 'cpu' else v)
+            fv = u.get('fast_vae') or {}
+            if fv:
+                self.vars['fv_enable'].set(bool(fv.get('enabled')))
+                if fv.get('mode') in FAST_VAE_MODE_DISP:
+                    self.vars['fv_mode'].set(FAST_VAE_MODE_DISP[fv['mode']])
+                if fv.get('desoft_on') is not None:
+                    self.vars['fv_desoft_on'].set(bool(fv.get('desoft_on')))
+                for key, var in (('desoft', 'fv_desoft'), ('sigma', 'fv_sigma'),
+                                 ('thresh', 'fv_thresh')):
+                    if fv.get(key) is not None:
+                        self.vars[var].set(str(fv[key]))
+                if fv.get('no_offload') is not None:
+                    self.vars['fv_no_offload'].set(bool(fv.get('no_offload')))
             if u.get('gpu') not in (None, ''):
                 g = u['gpu']
                 if g == 'auto':
@@ -2610,6 +2812,22 @@ class App:
         return tune_settings(preset, custom, self._gpu_idx(),
                              self._vram_effective(), self._out_mpx())
 
+    def _fast_vae_now(self):
+        """当前 UI 的 Fast 3 VAE 混合配置。"""
+        def _num(var, default):
+            try:
+                return float(self.vars[var].get())
+            except (TypeError, ValueError):
+                return default
+        mode = FAST_VAE_MODE_ID.get(self.vars['fv_mode'].get(), 'both')
+        return {'enabled': bool(self.vars['fv_enable'].get()),
+                'mode': mode,
+                'desoft_on': bool(self.vars['fv_desoft_on'].get()),
+                'desoft': _num('fv_desoft', 0.35),
+                'sigma': _num('fv_sigma', 1.2),
+                'thresh': _num('fv_thresh', 0.0),
+                'no_offload': bool(self.vars['fv_no_offload'].get())}
+
     def _upd_vram_hint(self, *_):
         """显存上限旁的动态提示:生效值 = min(显存上限, 总显存 − 运行模式预留)。"""
         if not hasattr(self, 'vram_hint'):
@@ -2728,6 +2946,27 @@ class App:
         self.tune_hint.config(
             text=(vtag if vtag else '未验证(首跑自动验/点「测试注入」) · ') + txt, foreground=GOLD)
 
+    def _upd_fv(self, *_):
+        """Fast 3 VAE 混合提示:引擎是否带 slf3/注入组件是否齐全。"""
+        if not hasattr(self, 'fv_hint'):
+            return
+        comp = (SLPTUNE_DIR / 'sitecustomize.py').is_file() \
+            and (SLPTUNE_DIR / 'slpfastvae.py').is_file()
+        if not comp:
+            self.fv_hint.config(text='✗ 缺少 slptune/slpfastvae.py 注入组件',
+                                foreground=ERR)
+            return
+        if not fast_vae_supported():
+            self.fv_hint.config(
+                text='当前引擎未检测到 slf3 模块(Topaz 20261208.0+ 才带 Fast 3 VAE);'
+                     '开启后会记录回退原生 VAE,不影响正常出片',
+                foreground=WARN)
+            return
+        self.fv_hint.config(
+            text='✓ 引擎支持 Fast 3 VAE;开启后 slp-26 采样 + slf-3 轻量 VAE(127.1M fp16)编解码;'
+                 '柔化=解码后负向 unsharp,强度 0.2~0.5 可压 Fast 解码的过锐细节',
+            foreground=OK)
+
     def _test_tune(self):
         """一键注入实测:后台跑 6 帧真任务,完成后弹窗+更新提示(任意机器可用)。"""
         self.tune_test_btn.state(['disabled'])
@@ -2794,7 +3033,8 @@ class App:
                         'fps': int(float(self.vars['u_fps'].get() or 24)),
                         'strength': round(float(self.vars['u_strength'].get()), 1),
                         'vram': vram_eff, 'vram_set': vram_raw,
-                        'enc': enc, 'gpu': gpu, 'tune': tune},
+                        'enc': enc, 'gpu': gpu, 'tune': tune,
+                        'fast_vae': self._fast_vae_now()},
             'fi': {'model': FI_ID.get(self.vars['f_model'].get(),
                                       self.vars['f_model'].get()),
                    'fps_in': round(fps_in_v, 3),
@@ -2885,6 +3125,7 @@ class App:
                 pass
             self._upd_seg()
             self._upd_tune()
+            self._upd_fv()
 
     def _engine_dialog(self):
         """引擎设置:自动检测失败时可手动指定 Topaz 安装目录与模型库(持久记忆)。"""
@@ -2906,7 +3147,7 @@ class App:
                       font=(FONT, 8), wraplength=430, justify='left'
                       ).grid(row=row, column=0, columnspan=3, sticky='w')
 
-        ttk.Label(body, text='安装目录(须含 neuroserver\\neuroserver.exe 与 ffmpeg.exe)').grid(
+        ttk.Label(body, text='安装目录(须含 neuroserver\\neuroserver.exe 与 ffmpeg.exe,ffmpeg 在根目录或 bin\\ 均可)').grid(
             row=1, column=0, columnspan=3, sticky='w')
         e_install = ttk.Entry(body, width=52)
         e_install.grid(row=2, column=0, sticky='we', pady=(2, 2))
@@ -2925,7 +3166,7 @@ class App:
         def upd_install(*_):
             p = e_install.get().strip()
             l_install.config(text='✓ 有效安装目录' if _valid_install(p)
-                             else ('留空=自动检测' if not p else '✗ 缺 neuroserver\\neuroserver.exe 或 ffmpeg.exe'),
+                             else ('留空=自动检测' if not p else '✗ 缺 neuroserver\\neuroserver.exe 或 ffmpeg.exe(根目录/bin\\)'),
                              foreground=OK if _valid_install(p) else (TX2 if not p else ERR))
         e_install.bind('<KeyRelease>', upd_install)
         l_install.grid(row=3, column=0, columnspan=3, sticky='w')
@@ -3185,6 +3426,18 @@ def cli_main(argv):
     p.add_argument('--gpu', default='auto', help='auto(默认)或 GPU 驱动号 0/1/…')
     p.add_argument('--tune', choices=['auto', 'native', 'conservative'], default='auto',
                    help='引擎调优预设(默认 auto=按显存自动)')
+    p.add_argument('--fast-vae', action='store_true',
+                   help='启用 Fast 3 VAE 混合:slp-26 采样 + slf-3 轻量 VAE(仅星光2.6,需引擎 20261208.0+)')
+    p.add_argument('--fast-vae-mode', choices=['both', 'encoder', 'decoder'], default='both',
+                   help='Fast VAE 替换范围:both=编码+解码(默认) | encoder | decoder')
+    p.add_argument('--fast-vae-desoft', type=float, default=0.0,
+                   help='Fast VAE 解码后细节柔化强度 0~1(默认 0=关闭;0.2~0.5 接近星光1档观感)')
+    p.add_argument('--fast-vae-desoft-sigma', type=float, default=1.2,
+                   help='柔化高斯半径 σ(默认 1.2,范围 0.3~6.0)')
+    p.add_argument('--fast-vae-desoft-thresh', type=float, default=0.0,
+                   help='柔化微纹理相对阈值(默认 0=等比例衰减;>0 保护强边缘)')
+    p.add_argument('--vae-no-offload', action='store_true',
+                   help='大显存实验:禁止 VAE/中间张量 offload 到 CPU')
     p.add_argument('--seg', type=float, default=0,
                    help='分段秒数,0=按显存自动(默认);仅超分生效')
     p.add_argument('--trim', type=int, default=0, help='试跑帧数(0=全部,默认)')
@@ -3266,7 +3519,14 @@ def cli_main(argv):
                     'resolution': resolution,
                     'fps': int(round(a.fps_in or 24)), 'strength': a.strength,
                     'vram': vram_eff, 'vram_set': a.vram,
-                    'enc': a.enc, 'gpu': a.gpu, 'tune': tune},
+                    'enc': a.enc, 'gpu': a.gpu, 'tune': tune,
+                    'fast_vae': {'enabled': bool(a.fast_vae),
+                                 'mode': a.fast_vae_mode,
+                                 'desoft_on': a.fast_vae_desoft > 0,
+                                 'desoft': a.fast_vae_desoft,
+                                 'sigma': a.fast_vae_desoft_sigma,
+                                 'thresh': a.fast_vae_desoft_thresh,
+                                 'no_offload': bool(a.vae_no_offload)}},
         'fi': {'model': a.fi_model, 'fps_in': a.fps_in or 0, 'fps_out': a.fps_out,
                'slowmo': 1.0, 'instances': 2, 'vram': 0.85,
                'rdt_on': True, 'rdt_sens': 5, 'scene': False,
@@ -3330,8 +3590,11 @@ def main():
         st = engine_status()
         lines = [f'引擎: {"OK" if st["ok"] else "不完整"}']
         lines += ['安装目录: ' + str(st['install'] or '未找到'),
+                  'ffmpeg: ' + str(st['ffmpeg'] or '未找到'),
                   '模型库: ' + str(st['model_store'] or '未找到'),
                   'slp26 权重: ' + ('✓' if st['slp26_ready'] else '✗'),
+                  'Fast VAE 引擎模块(slf3): ' + ('✓' if st['fast_vae_engine'] else '✗(需引擎 20261208.0+)'),
+                  'Fast VAE 注入组件: ' + ('✓' if st['fast_vae_component'] else '✗'),
                   '模型元数据: ' + str(st['model_meta'] or '未找到'),
                   'GPU: ' + (', '.join(f"#{g['driver_idx']} {g['name']}" for g in st['gpus']) or '未检测到')]
         tc = get_tune_cache()

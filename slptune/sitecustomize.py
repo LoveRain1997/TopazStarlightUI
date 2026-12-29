@@ -27,6 +27,16 @@ _KEYS = {
 
 _any_env = any(k in _os.environ for k in _KEYS)
 
+_FASTVAE_ENV = (
+    'SLPTUNE_FAST_VAE', 'SLPTUNE_FAST_VAE_DESOFT',
+    'SLPTUNE_FAST_VAE_DESOFT_SIGMA', 'SLPTUNE_FAST_VAE_DESOFT_THRESH',
+    'SLPTUNE_VAE_NO_OFFLOAD', 'SLPTUNE_VAE_NO_TILE',
+    'SLPTUNE_VAE_ENC_TILE', 'SLPTUNE_VAE_DEC_TILE',
+    'SLPTUNE_VAE_ENC_OVERLAP', 'SLPTUNE_VAE_DEC_OVERLAP',
+    'SLPTUNE_HWDEC',
+)
+_any_fastvae_env = any(k in _os.environ for k in _FASTVAE_ENV)
+
 
 def _log(msg):
     try:
@@ -80,3 +90,11 @@ try:
     _install()
 except Exception as e:
     _log(f'install failed (ignored): {e}')
+
+if _any_fastvae_env:
+    try:
+        # slpfastvae 与 sitecustomize 同目录,通过 PYTHONPATH 直接导入;
+        # 不向 Topaz 引擎目录写 .pth,退出后不留残留文件。
+        import slpfastvae  # noqa: F401
+    except Exception as e:
+        _log(f'fastvae import failed (ignored): {e}')
