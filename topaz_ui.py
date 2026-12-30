@@ -25,6 +25,7 @@ UI 为 tkinter(Python 自带),内存占用 ~40MB,无线程阻塞:
   - CPU 回退编码用 h264_mf(Topaz ffmpeg 是 LGPL 构建,无 libx264)。
   - 模型库可能在 E:\\ProgramData\\...\\models\\models(GUI 迁移过),按盘符扫。
 """
+import copy
 import json
 import hashlib
 import math
@@ -246,6 +247,26 @@ SLP_ID = {disp: mid for disp, mid in SLP_MODELS}
 FI_ID = {disp: mid for disp, mid in FI_MODELS}
 SLP_DISP = {mid: disp for disp, mid in SLP_MODELS}
 FI_DISP = {mid: disp for disp, mid in FI_MODELS}
+
+# ---- 自动二次放大:第一遍全部成功后,把成功输出重新入队再做一遍超分(不重复插帧) ----
+# key 格式沿用 模型@倍数;第二遍只允许本 UI 已支持的模型。
+SECOND_MODELS = [
+    ('星光 2.6 2x', 'slp-26@2', 'slp-26', 2.0),
+    ('星光 2.6 1x', 'slp-26@1', 'slp-26', 1.0),
+    ('星光 Mini 2x', 'slm@2', 'slm', 2.0),
+    ('星光 Mini 1x', 'slm@1', 'slm', 1.0),
+    ('Astra 2x', 'astra@2', 'astra', 2.0),
+    ('Astra 1x', 'astra@1', 'astra', 1.0),
+    ('Astra HQ 2x', 'astrahq@2', 'astrahq', 2.0),
+    ('Astra HQ 1x', 'astrahq@1', 'astrahq', 1.0),
+    ('Astra Sharp 2x', 'astrasharp@2', 'astrasharp', 2.0),
+    ('Astra Sharp 1x', 'astrasharp@1', 'astrasharp', 1.0),
+    ('Astra Fast 2x', 'astrafast@2', 'astrafast', 2.0),
+    ('Astra Fast 1x', 'astrafast@1', 'astrafast', 1.0),
+]
+SECOND_BY_KEY = {key: (label, model, scale) for label, key, model, scale in SECOND_MODELS}
+SECOND_KEY_BY_DISP = {label: key for label, key, _, _ in SECOND_MODELS}
+SECOND_DEFAULT_KEY = SECOND_MODELS[0][1]
 
 # ---- 引擎调优(思路源自 skv89/Topaz-SLP-Launcher:PYTHONPATH+sitecustomize
 #      在 neuroserver 进程内改 SLP 模块全局变量)。小图实测(144帧 320×240→640×480):
@@ -1465,9 +1486,17 @@ def _task_tag(src, p, seg_sec, info):
         'seg': round(float(seg_sec or 0), 3),
     }
     if mode in ('upscale', 'chain'):
+        fv = up.get('fast_vae') or {}
+        fv_on = bool(fv.get('enabled'))
         key['up'] = [up.get('model'), float(up.get('scale') or 0),
                      float(up.get('strength') or 0), float(up.get('vram') or 0),
-                     up.get('tune')]
+                     up.get('tune'), fv_on,
+                     (fv.get('mode') if fv_on else None),
+                     (bool(fv.get('desoft_on')) if fv_on else False),
+                     (float(fv.get('desoft') or 0) if fv_on and fv.get('desoft_on') else 0.0),
+                     (float(fv.get('sigma') or 0) if fv_on and fv.get('desoft_on') else 0.0),
+                     (float(fv.get('thresh') or 0) if fv_on and fv.get('desoft_on') else 0.0),
+                     (bool(fv.get('no_offload')) if fv_on else False)]
     if mode in ('fi', 'chain'):
         key['fi'] = [fi.get('model'), float(fi.get('fps_in') or info.get('fps') or 0),
                      float(fi.get('fps_out') or 0), float(fi.get('slowmo') or 1),
@@ -1856,6 +1885,55 @@ def start_job(params):
     return job, None
 
 
+def build_second_params(job):
+    """第一遍结束后按 job.params['second'] 生成第二遍超分参数。
+    返回 (params2|None, 成功输出列表, 提示/错误文本)。"""
+    sec = (job.params or {}).get('second') or {}
+    if not sec.get('enabled'):
+        return None, [], ''
+    key = sec.get('model_key') or SECOND_DEFAULT_KEY
+    entry = SECOND_BY_KEY.get(key)
+    if not entry:
+        return None, [], '二次放大模型无效'
+    label, model, scale = entry
+    outs = []
+    for item in job.queue_done:
+        if len(item) < 3 or item[1] != 'done':
+            continue
+        pth = item[2]
+        if pth and os.path.isfile(pth):
+            pth = os.path.normpath(pth)
+            if pth not in outs:
+                outs.append(pth)
+    if not outs:
+        return None, [], '[二次] 第一遍没有成功输出,跳过二次放大'
+    params2 = copy.deepcopy(job.params)
+    params2['mode'] = 'upscale'                 # 第二遍只超分,不再重复插帧
+    params2['input'] = outs[0]
+    params2['inputs'] = outs
+    params2['trim_frames'] = 0                  # 第一遍输出都是完整时长
+    params2['second'] = dict(sec, enabled=False) # 防止递归再次触发
+    params2['_second_pass'] = True
+    up2 = dict(params2.get('upscale') or {})
+    up2['model'] = model
+    up2['scale'] = float(scale)
+    up2['resolution'] = None                    # 清掉平台目标,按第二遍指定倍数走
+    if model != 'slp-26':
+        # Fast 3 VAE 仅支持 slp-26;第二遍换其他模型时关闭,避免校验失败/误注入
+        fv2 = dict(up2.get('fast_vae') or {})
+        fv2['enabled'] = False
+        fv2['no_offload'] = False
+        up2['fast_vae'] = fv2
+    params2['upscale'] = up2
+    out2 = dict(params2.get('out') or {})
+    # 第二遍输入是第一遍成品:清空输出目录/日期子目录,成品直接落在第一遍成品旁边
+    out2['dir'] = ''
+    out2['date_sub'] = False
+    out2['prefix'] = ''    # 第一遍成品名已带原标注,第二遍用自动标注避免重复自定义前缀
+    params2['out'] = out2
+    return params2, outs, label
+
+
 def _validate(params):
     mode = params.get('mode')
     if mode not in ('upscale', 'fi', 'chain'):
@@ -1892,6 +1970,12 @@ def _validate(params):
             return '输出帧率不能小于输入帧率'
         if fps_out == fps_in and float(fi.get('slowmo') or 1) <= 1.0:
             return '输出帧率需大于输入帧率,或慢动作倍数 >1'
+    sec = params.get('second') or {}
+    if sec.get('enabled'):
+        if mode not in ('upscale', 'chain'):
+            return '二次放大仅支持超分或超分+插帧模式'
+        if sec.get('model_key') not in SECOND_BY_KEY:
+            return '二次放大模型无效'
     out = params.get('out', {})
     if out.get('dir') and not os.path.isdir(out['dir']):
         try:
@@ -2048,6 +2132,8 @@ class App:
         v['fv_sigma'] = tk.StringVar(value='1.2')
         v['fv_thresh'] = tk.StringVar(value='0.0')
         v['fv_no_offload'] = tk.BooleanVar(value=False)
+        v['second_on'] = tk.BooleanVar(value=False)
+        v['second_model'] = tk.StringVar(value=SECOND_MODELS[0][0])
         v['outsize'] = tk.StringVar(value='')
         v['status'] = tk.StringVar(value='')
         return v
@@ -2222,6 +2308,26 @@ class App:
                                  wraplength=780, justify='left')
         self.fv_hint.pack(fill='x', pady=(0, 3))
         self._upd_fv()
+
+        # -- 自动二次放大(第一遍全部完成后,把成功输出重新入队只做第二遍超分) --
+        sec_lf = ttk.Labelframe(self.p_up, text=' 二次放大 (自动) ')
+        sec_lf.pack(fill='x', pady=(4, 2))
+        self.second_cb = ttk.Combobox(
+            sec_lf, textvariable=self.vars['second_model'], state='readonly',
+            width=20, values=[d for d, *_ in SECOND_MODELS])
+        self._row(sec_lf,
+                  (ttk.Checkbutton(sec_lf, text='第一遍完成后自动二次放大',
+                                   variable=self.vars['second_on'],
+                                   command=self._upd_second), {}),
+                  (ttk.Label(sec_lf, text='第二遍模型'), {'padx': (14, 4)}),
+                  (self.second_cb, {}),
+                  pady=3)
+        self.second_hint = ttk.Label(
+            sec_lf, style='Dim.TLabel', wraplength=780, justify='left',
+            text='第一遍队列全部结束后,只把成功输出重新入队再做一遍超分(不重复插帧);'
+                 '第二遍选星光 2.6 时沿用上面的 Fast 3 VAE 设置,选其他模型自动关闭 Fast VAE')
+        self.second_hint.pack(fill='x', pady=(0, 3))
+        self._upd_second()
 
         # -- 插帧参数 --
         self.p_fi = ttk.Labelframe(main, text=' 插帧参数 ')
@@ -2494,6 +2600,20 @@ class App:
             if fi.get('scene') is not None:
                 self.vars['f_scene'].set(bool(fi['scene']))
 
+        # ③.5 自动二次放大
+        sec = cfg.get('second') or {}
+        if sec:
+            self.vars['second_on'].set(bool(sec.get('enabled')))
+            key = sec.get('model_key')
+            if key in SECOND_BY_KEY:
+                self.vars['second_model'].set(SECOND_BY_KEY[key][0])
+            elif sec.get('model'):
+                for label, skey, smodel, _sc in SECOND_MODELS:
+                    if smodel == sec.get('model'):
+                        self.vars['second_model'].set(label)
+                        break
+            self._upd_second()
+
         # ④ 其他
         if cfg.get('trim_frames') is not None:
             self.vars['trim'].set(str(cfg.get('trim_frames') or 0))
@@ -2611,7 +2731,8 @@ class App:
         选中 = set(self.queue_list.curselection())
         self.queue_list.delete(0, 'end')
         for i, r in enumerate(self._rows):
-            self.queue_list.insert('end', f"{self._QICON.get(r['status'], '')}{r['path']}")
+            阶段 = '② ' if r.get('stage') == 2 else ''
+            self.queue_list.insert('end', f"{self._QICON.get(r['status'], '')}{阶段}{r['path']}")
             if r['status'] == 'done':
                 self.queue_list.itemconfig('end', foreground='#6b6b6b')
             elif r['status'] == 'failed':
@@ -2811,6 +2932,13 @@ class App:
                       'dec_tile': dt, 'dec_overlap': max(8, dt // 8)}
         return tune_settings(preset, custom, self._gpu_idx(),
                              self._vram_effective(), self._out_mpx())
+
+    def _upd_second(self, *_):
+        """二次放大开关打开后才允许选第二遍模型。"""
+        if not hasattr(self, 'second_cb'):
+            return
+        self.second_cb.state(['!disabled'] if self.vars['second_on'].get()
+                             else ['disabled'])
 
     def _fast_vae_now(self):
         """当前 UI 的 Fast 3 VAE 混合配置。"""
@@ -3051,6 +3179,11 @@ class App:
                     'date_sub': self.vars['o_date'].get(),
                     'keep_audio': self.vars['o_audio'].get(),
                     'shutdown': self.vars['shutdown'].get()},
+            'second': {'enabled': bool(self.vars['second_on'].get())
+                                  and self.vars['mode'].get() in ('upscale', 'chain'),
+                       'model_key': SECOND_KEY_BY_DISP.get(
+                           self.vars['second_model'].get(),
+                           self.vars['second_model'].get())},
             'tune_ui': {'preset': preset,
                         'chunk': self.vars['tune_chunk'].get(),
                         'conv': self.vars['tune_conv'].get(),
@@ -3066,6 +3199,7 @@ class App:
             if messagebox.askokcancel('重新处理',
                                       '列表里没有待处理的文件。\n把已完成的和失败的行都重置为待处理并重新处理?\n(会再生成一份输出)',
                                       parent=self.root):
+                self._rows = [r for r in self._rows if r.get('stage') != 2]
                 for r in self._rows:
                     if r['status'] in ('done', 'failed', 'cancelled'):
                         r['status'] = 'pending'
@@ -3238,6 +3372,44 @@ class App:
         self.log_txt.see('end')
         self.log_txt.config(state='disabled')
 
+    def _maybe_start_second_pass(self, job):
+        """第一遍成功后,把成功输出自动重新加入队列做第二遍超分。
+        返回 True=已启动第二遍, 'wait'=上一任务还在收尾, False=不启动。"""
+        sec = (job.params or {}).get('second') or {}
+        if not sec.get('enabled'):
+            return False
+        params2, outs, msg = build_second_params(job)
+        if not outs:
+            if msg:
+                self._console_line(msg, 'tag')
+            return False
+        if Job.active is not None:
+            return 'wait'
+        err = _validate(params2)
+        if err:
+            self._console_line(f'[二次] 启动失败: {err}', 'err')
+            return False
+        for pth in outs:
+            if not any(r['path'] == pth and r.get('stage') == 2 for r in self._rows):
+                self._rows.append({'path': pth, 'status': 'pending', 'stage': 2})
+        self._render_queue()
+        job2, e2 = start_job(params2)
+        if not job2 or e2:
+            for r in self._rows:
+                if r.get('stage') == 2 and r['status'] == 'pending':
+                    r['status'] = 'failed'
+            self._render_queue()
+            self._console_line(f'[二次] 启动失败: {e2 or "未知错误"}', 'err')
+            return False
+        self.job = job2
+        self.shown_log_n = 0
+        self.btn_run.config(state='disabled')
+        self.btn_cancel.config(state='normal')
+        self._console_line(f'[二次] 第一遍完成,开始二次放大 ({msg} · {len(outs)} 个,只超分)…', 'tag')
+        self.vars['status'].set(f'第一遍完成,开始二次放大 ({len(outs)} 个)…')
+        self.status_lbl.config(foreground=TX)
+        return True
+
     def _maybe_shutdown(self, job):
         """任务成功且勾选了自动关机 → 计划 60 秒倒计时(失败/取消不触发)。"""
         if not self.vars['shutdown'].get():
@@ -3355,6 +3527,13 @@ class App:
                     self.step_lbl.config(text='全部步骤完成')
                     self.last_lbl.config(text=job.output or '—')
                     self.bar['value'] = 100
+                    二次 = self._maybe_start_second_pass(job)
+                    if 二次 == 'wait':
+                        self.root.after(400, self._poll)
+                        return
+                    if 二次:
+                        self.root.after(400, self._poll)
+                        return
                     self._maybe_shutdown(job)
                 elif job.status == 'cancelled':
                     self.vars['status'].set('已取消')
